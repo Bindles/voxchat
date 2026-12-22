@@ -380,18 +380,20 @@ fn voices_cmd() -> i32 {
     let kdir = tts::kokoro_model_dir(&cfg);
     let kokoro_ok = tts::kokoro_python(&cfg).is_some() && kdir.join("voices-v1.0.bin").exists();
     println!("engine: {}  voice: {}", cfg.engine, cfg.voice);
-    println!("\nKokoro voices (warm / natural: af_heart, af_bella, af_nicole, bf_emma; male: am_michael, am_onyx, bm_george):");
+    println!("\nKokoro quick voices (Nick's picks):");
     if !kokoro_ok {
         println!("  (kokoro not installed; run install.sh)");
     } else {
-        let all = [
-            "af_heart", "af_bella", "af_nicole", "af_aoede", "af_kore", "af_sarah",
-            "bf_emma", "af_river", "am_michael", "am_onyx", "am_fenrir", "bm_george",
-        ];
-        for v in all {
+        let quick = ["af_heart", "bf_emma"];
+        for v in quick {
             println!("  {} {}", if v == cfg.voice { "*" } else { " " }, v);
         }
-        println!("  (all voices: python tools/kokoro/bin/python kokoro-tts.py --list-voices)");
+        if !quick.contains(&cfg.voice.as_str()) {
+            println!("  * {} (extra)", cfg.voice);
+        }
+        println!("  Other Kokoro voices are hidden from this list; pick any id with:");
+        println!("    voxchat config set voice ID");
+        println!("  List all ids: python ~/.local/share/voxchat/tools/kokoro/bin/python ~/.local/share/voxchat/kokoro-tts.py --list-voices");
     }
     println!("\nPiper voices in ~/.local/share/voxchat/voices:");
     let dir = util::data_dir().join("voices");

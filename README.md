@@ -89,11 +89,22 @@ double-tap Caps Lock):
 - Push-to-talk is fully off. Caps Lock does nothing for VoxChat: no recording,
   no mic capture, no whisper request, no typed text. Because the bind is
   non-consuming and caps is `caps:none`, the key goes back to the game.
-- Single quick taps (under 350 ms) never dictate in normal mode either; two
-  quick taps within 450 ms toggle game mode.
+- **Why `code:66`:** with `caps:none` the Caps key has no `Caps_Lock` keysym
+  (XKB maps it to `VoidSymbol`), so a bind named `Caps_Lock` can miss. The
+  Hyprland bind uses the hardware key code `code:66` (Caps Lock) instead, which
+  matches with or without the keysym.
+- **Double-tap timing:** a tap is a press-release of 450 ms or less and never
+  dictates. Two taps toggle game mode when the second press starts within
+  500 ms after the first release (or the second short tap ends within 700 ms
+  of the first release). The toggle fires on the second press, so it does not
+  depend on the second release. Every press and release is logged in
+  `~/.local/state/voxchat/voxchat.log` (`ptt down:` / `ptt up:` lines).
+- A single quick tap in game mode does nothing and stays in game mode.
 - To leave game mode: double-tap Caps Lock again, click **Game mode** in the
-  widget, press `SUPER + ALT + G`, or run `voxchat game off`. A desktop
-  notification says how to leave when game mode turns on.
+  widget, press `SUPER + ALT + G`, or run `voxchat game off`. If the Caps Lock
+  gesture ever feels unreliable, the widget button and `SUPER + ALT + G` are
+  the direct one-event toggles. A desktop notification says how to leave when
+  game mode turns on.
 - The state is saved in `~/.config/voxchat/config` (`game_mode=true|false`) and
   shown in `voxchat status` and the widget.
 
@@ -130,10 +141,13 @@ Config file: `~/.config/voxchat/config` (key=value). Use
 - **Engine** (`engine=`): default `kokoro` (Kokoro-82M, warm and natural).
   `piper` is the fast CPU fallback.
   - **Kokoro voices** (`voice=` with `engine=kokoro`): default `af_heart`.
-    Other warm picks: `af_bella`, `af_nicole`, `af_aoede`, `bf_emma`. Male:
-    `am_michael`, `am_onyx`, `am_fenrir`, `bm_george`. `voxchat voices` lists
-    the common ones; `python ~/.local/share/voxchat/tools/kokoro/bin/python
-    ~/.local/share/voxchat/kokoro-tts.py --list-voices` lists all 50+.
+    Quick voices: `af_heart` and `bf_emma` (the only ones shown by
+    `voxchat voices`). All other Kokoro voices still work with
+    `voxchat config set voice ID`; list every id with `python
+    ~/.local/share/voxchat/tools/kokoro/bin/python
+    ~/.local/share/voxchat/kokoro-tts.py --list-voices`. Sample picks: nerdy
+    `af_nicole`, `af_sky`, `af_nova`, `am_fenrir`; Asian `jf_alpha` (Japanese,
+    `--lang ja`), `zf_xiaobei` and `zf_xiaoxiao` (Chinese, `--lang cmn`).
   - **Piper voices** (`voice=` with `engine=piper`): `en_US-lessac-high` (old
     default), `en_US-ryan-high`, `en_US-amy-medium`, `en_US-hfc_female-medium`,
     `en_US-kristin-medium` are installed. Any Piper `.onnx` voice works: put
@@ -141,9 +155,13 @@ Config file: `~/.config/voxchat/config` (key=value). Use
     and set `voice=<name>`.
   - **Speed** (`length_scale=`): works for both engines. For Kokoro it is
     converted to speed (`speed = 1 / length_scale`).
-- **Voice samples:** `samples/` has the same warm line rendered with Kokoro
-  (`af_heart`, `af_bella`, `af_nicole`, `af_aoede`, `bf_emma`) and Piper
-  (`lessac-high`, `ryan-high`, `amy-medium`, `hfc_female-medium`,
+- **Voice samples:** `samples/` has the same warm English line rendered with
+  Kokoro quick voices (`af_heart`, `bf_emma`), nerdy picks (`af_nicole`,
+  `af_sky`, `af_nova`, `am_fenrir`), older Kokoro picks (`af_bella`,
+  `af_aoede`), Asian voices (`kokoro-jf_alpha-ja.wav` Japanese,
+  `kokoro-jf_alpha-en.wav` English, `kokoro-zf_xiaobei-zh.wav` Chinese,
+  `kokoro-zf_xiaoxiao-zh.wav` Chinese, `kokoro-zf_xiaoxiao-en.wav` English) and
+  Piper (`lessac-high`, `ryan-high`, `amy-medium`, `hfc_female-medium`,
   `kristin-medium`). Hear them all:
 
   ```sh

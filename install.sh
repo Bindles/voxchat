@@ -128,7 +128,7 @@ local vox = (os.getenv("HOME") or "") .. "/.local/bin/voxchat"
 
 -- Caps Lock is the main mic key (caps:none is set in hypr/input.lua, so it
 -- never types capitals). non_consuming passes the key to games/apps too.
-o.bind_hold("Caps_Lock", "VoxChat: hold Caps Lock to talk", vox .. " ptt down", "VoxChat: stop and type", vox .. " ptt up", { ignore_mods = true, non_consuming = true })
+o.bind_hold("code:66", "VoxChat: hold Caps Lock to talk", vox .. " ptt down", "VoxChat: stop and type", vox .. " ptt up", { ignore_mods = true, non_consuming = true })
 -- SUPER + ALT + V is the alternative push-to-talk key.
 o.bind_hold("SUPER + ALT + V", "VoxChat: push-to-talk", vox .. " ptt down", "VoxChat: stop and type", vox .. " ptt up")
 -- Read the selected text aloud.

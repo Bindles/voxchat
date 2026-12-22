@@ -357,43 +357,86 @@ fn handle_command(
     }
 }
 
-/// A short tap (under this) never dictates: it is either a stray tap or half
-/// of a double-tap. Two short taps within the gap toggle game mode.
-const TAP_SHORT_MS: u64 = 350;
-const DOUBLE_TAP_GAP_MS: u64 = 450;
+/// Tap timing for the Caps Lock game-mode gesture.
+/// A tap is a press-release shorter than TAP_MAX_MS; it never dictates.
+/// Two taps toggle game mode when the second press starts within
+/// DOUBLE_TAP_GAP_MS after the first release (or within DOUBLE_TAP_PRESS_MS
+/// of the first press). The toggle fires on the second press, so it does not
+/// depend on the second release and works with slightly slow double-taps.
+const TAP_MAX_MS: u64 = 450;
+const DOUBLE_TAP_GAP_MS: u64 = 500;
+const DOUBLE_TAP_PRESS_MS: u64 = 700;
 
 fn ptt_down(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
-    {
+    let now = Instant::now();
+    let (game, double_tap) = {
         let mut c = lock(core);
-        c.tap_down = Some(Instant::now());
-        if c.game_mode {
-            return "game mode (Caps Lock PTT off)".into();
+        let double = c
+            .last_tap_up
+            .map(|t| now.duration_since(t) <= Duration::from_millis(DOUBLE_TAP_GAP_MS))
+            .unwrap_or(false);
+        if double {
+            c.last_tap_up = None;
+            c.tap_down = None;
+        } else {
+            c.tap_down = Some(now);
         }
+        (c.game_mode, double)
+    };
+    if double_tap {
+        let on = !game;
+        util::log(&format!("ptt down: double-tap -> game mode {}", if on { "on" } else { "off" }));
+        let rec = {
+            let mut c = lock(core);
+            c.recording.take()
+        };
+        if let Some(r) = rec {
+            let _ = r.stop();
+        }
+        return set_game_mode(core, on);
     }
+    if game {
+        util::log("ptt down: game mode (ignored)");
+        return "game mode (Caps Lock PTT off)".into();
+    }
+    util::log("ptt down: recording");
     start_recording(core, dict_tx)
 }
 
 fn ptt_up(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
+    let now = Instant::now();
     let (game, down, last_up) = {
         let mut c = lock(core);
         (c.game_mode, c.tap_down.take(), c.last_tap_up)
     };
-    let is_short = down
-        .map(|t| t.elapsed() < Duration::from_millis(TAP_SHORT_MS))
-        .unwrap_or(false);
-    let is_double = is_short
+    let Some(down) = down else {
+        // Release after a double-tap press was already handled on press.
+        return if game {
+            "game mode (Caps Lock PTT off)".into()
+        } else {
+            "not recording".into()
+        };
+    };
+    let dur_ms = down.elapsed().as_millis() as u64;
+    let is_short = dur_ms <= TAP_MAX_MS;
+    // Release-side fallback: a second short tap that ends soon after the first
+    // release also toggles, in case the press happened before the first release
+    // was recorded (very fast double-tap).
+    let release_double = is_short
         && last_up
-            .map(|t| t.elapsed() < Duration::from_millis(DOUBLE_TAP_GAP_MS))
-            .unwrap_or(false);
+            .map(|t| now.duration_since(t) <= Duration::from_millis(DOUBLE_TAP_PRESS_MS))
+            .unwrap_or(false)
+        && last_up.map(|t| t < down).unwrap_or(false);
     if game {
-        if is_double {
+        if release_double {
+            util::log(&format!("ptt up: dur={}ms double-tap -> game mode off", dur_ms));
             return set_game_mode(core, false);
         }
-        lock(core).last_tap_up = if is_short { Some(Instant::now()) } else { None };
+        lock(core).last_tap_up = if is_short { Some(now) } else { None };
+        util::log(&format!("ptt up: dur={}ms game mode (ignored)", dur_ms));
         return "game mode (Caps Lock PTT off)".into();
     }
-    if is_double {
-        // Second quick tap: drop this recording and enter game mode.
+    if release_double {
         let rec = {
             let mut c = lock(core);
             c.last_tap_up = None;
@@ -402,6 +445,7 @@ fn ptt_up(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
         if let Some(r) = rec {
             let _ = r.stop();
         }
+        util::log(&format!("ptt up: dur={}ms double-tap -> game mode on", dur_ms));
         return set_game_mode(core, true);
     }
     if is_short {
@@ -413,10 +457,12 @@ fn ptt_up(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
         if let Some(r) = rec {
             let _ = r.stop();
         }
-        lock(core).last_tap_up = Some(Instant::now());
-        return "too short".into();
+        lock(core).last_tap_up = Some(now);
+        util::log(&format!("ptt up: dur={}ms tap (ignored)", dur_ms));
+        return "tap".into();
     }
     lock(core).last_tap_up = None;
+    util::log(&format!("ptt up: dur={}ms dictation", dur_ms));
     finish_recording(core, dict_tx)
 }
 
@@ -426,6 +472,7 @@ fn set_game_mode(core: &Arc<Mutex<Core>>, on: bool) -> String {
         let changed = c.game_mode != on;
         c.game_mode = on;
         c.last_tap_up = None;
+        c.tap_down = None;
         if on {
             if let Some(rec) = c.recording.take() {
                 let _ = rec.stop();
