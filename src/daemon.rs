@@ -30,6 +30,10 @@ struct Core {
     rec_id: u64,
     muted: bool,
     autoread: bool,
+    speaking: bool,
+    game_mode: bool,
+    tap_down: Option<Instant>,
+    last_tap_up: Option<Instant>,
     tts_gen: u64,
     tts_counter: u64,
     slot: audio::PlayerSlot,
@@ -49,12 +53,17 @@ impl Core {
     fn new(cfg: Config) -> Core {
         let muted = cfg.muted;
         let autoread = cfg.autoread;
+        let game_mode = cfg.game_mode;
         Core {
             cfg,
             recording: None,
             rec_id: 0,
             muted,
             autoread,
+            speaking: false,
+            game_mode,
+            tap_down: None,
+            last_tap_up: None,
             tts_gen: 0,
             tts_counter: 0,
             slot: audio::PlayerSlot::default(),
@@ -221,15 +230,39 @@ fn handle_command(
     let arg = parts.next().unwrap_or("").trim();
     match cmd {
         "ping" => ("pong".into(), false),
+        "widget-status" => {
+            let c = lock(core);
+            let yn = |b: bool| if b { "on" } else { "off" };
+            (
+                format!(
+                    "daemon=on autoread={} speaking={} game={} muted={}",
+                    yn(c.autoread),
+                    yn(c.speaking),
+                    yn(c.game_mode),
+                    yn(c.muted)
+                ),
+                false,
+            )
+        }
+        "game" => {
+            let cur = lock(core).game_mode;
+            let want = parse_toggle(arg, cur);
+            (set_game_mode(core, want), false)
+        }
         "ptt" | "talk" => match arg {
-            "down" | "start" | "" => (start_recording(core, dict_tx), false),
-            "up" | "stop" => (finish_recording(core, dict_tx), false),
+            "down" | "start" | "" => (ptt_down(core, dict_tx), false),
+            "up" | "stop" => (ptt_up(core, dict_tx), false),
             "toggle" => {
-                let recording = lock(core).recording.is_some();
+                let (recording, game) = {
+                    let c = lock(core);
+                    (c.recording.is_some(), c.game_mode)
+                };
                 if recording {
-                    (finish_recording(core, dict_tx), false)
+                    (ptt_up(core, dict_tx), false)
+                } else if game {
+                    (ptt_down(core, dict_tx), false)
                 } else {
-                    (start_recording(core, dict_tx), false)
+                    (ptt_down(core, dict_tx), false)
                 }
             }
             _ => ("usage: ptt down|up|toggle".into(), false),
@@ -314,6 +347,7 @@ fn handle_command(
             let mut c = lock(core);
             c.cfg = Config::load();
             c.muted = c.cfg.muted;
+            c.game_mode = c.cfg.game_mode;
             util::log("config reloaded");
             ("reloaded".into(), false)
         }
@@ -321,6 +355,100 @@ fn handle_command(
         "shutdown" | "quit" => ("bye".into(), true),
         _ => (format!("unknown command: {}", cmd), false),
     }
+}
+
+/// A short tap (under this) never dictates: it is either a stray tap or half
+/// of a double-tap. Two short taps within the gap toggle game mode.
+const TAP_SHORT_MS: u64 = 350;
+const DOUBLE_TAP_GAP_MS: u64 = 450;
+
+fn ptt_down(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
+    {
+        let mut c = lock(core);
+        c.tap_down = Some(Instant::now());
+        if c.game_mode {
+            return "game mode (Caps Lock PTT off)".into();
+        }
+    }
+    start_recording(core, dict_tx)
+}
+
+fn ptt_up(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
+    let (game, down, last_up) = {
+        let mut c = lock(core);
+        (c.game_mode, c.tap_down.take(), c.last_tap_up)
+    };
+    let is_short = down
+        .map(|t| t.elapsed() < Duration::from_millis(TAP_SHORT_MS))
+        .unwrap_or(false);
+    let is_double = is_short
+        && last_up
+            .map(|t| t.elapsed() < Duration::from_millis(DOUBLE_TAP_GAP_MS))
+            .unwrap_or(false);
+    if game {
+        if is_double {
+            return set_game_mode(core, false);
+        }
+        lock(core).last_tap_up = if is_short { Some(Instant::now()) } else { None };
+        return "game mode (Caps Lock PTT off)".into();
+    }
+    if is_double {
+        // Second quick tap: drop this recording and enter game mode.
+        let rec = {
+            let mut c = lock(core);
+            c.last_tap_up = None;
+            c.recording.take()
+        };
+        if let Some(r) = rec {
+            let _ = r.stop();
+        }
+        return set_game_mode(core, true);
+    }
+    if is_short {
+        // Single quick tap: no dictation. Remember it to spot a double-tap.
+        let rec = {
+            let mut c = lock(core);
+            c.recording.take()
+        };
+        if let Some(r) = rec {
+            let _ = r.stop();
+        }
+        lock(core).last_tap_up = Some(Instant::now());
+        return "too short".into();
+    }
+    lock(core).last_tap_up = None;
+    finish_recording(core, dict_tx)
+}
+
+fn set_game_mode(core: &Arc<Mutex<Core>>, on: bool) -> String {
+    let (changed, notify) = {
+        let mut c = lock(core);
+        let changed = c.game_mode != on;
+        c.game_mode = on;
+        c.last_tap_up = None;
+        if on {
+            if let Some(rec) = c.recording.take() {
+                let _ = rec.stop();
+            }
+        }
+        c.cfg.game_mode = on;
+        let _ = Config::set_key("game_mode", if on { "true" } else { "false" });
+        (changed, c.cfg.notify)
+    };
+    if changed {
+        util::log(&format!("game mode {}", if on { "on" } else { "off" }));
+        if notify {
+            util::notify(
+                true,
+                if on {
+                    "Game mode ON: Caps Lock push-to-talk is off. Double-tap Caps Lock or use the VoxChat widget to leave."
+                } else {
+                    "Game mode OFF: Caps Lock push-to-talk is on"
+                },
+            );
+        }
+    }
+    format!("game mode {}", if on { "on" } else { "off" })
 }
 
 fn start_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
@@ -569,6 +697,7 @@ fn tts_worker(core: Arc<Mutex<Core>>, rx: Receiver<SpeakJob>) {
         if clean.trim().is_empty() {
             continue;
         }
+        lock(&core).speaking = true;
         let chunks = tts::chunks(&clean);
         util::log(&format!(
             "speak [{}] {} chars in {} chunks",
@@ -619,6 +748,7 @@ fn tts_worker(core: Arc<Mutex<Core>>, rx: Receiver<SpeakJob>) {
             }
             tts::remove_quiet(&wav);
         }
+        lock(&core).speaking = false;
         slot.clear();
     }
 }
@@ -648,6 +778,7 @@ fn enqueue_speak(core: &Arc<Mutex<Core>>, tx: &Sender<SpeakJob>, text: &str, sou
 fn stop_tts(core: &Arc<Mutex<Core>>) -> String {
     let mut c = lock(core);
     c.tts_gen += 1;
+    c.speaking = false;
     c.slot.kill();
     "stopped".into()
 }
@@ -752,6 +883,8 @@ fn status_text(core: &Arc<Mutex<Core>>) -> String {
     s.push_str(&format!("recording: {}\n", if c.recording.is_some() { "yes" } else { "no" }));
     s.push_str(&format!("muted: {}\n", if c.muted { "yes" } else { "no" }));
     s.push_str(&format!("autoread: {}\n", if c.autoread { "yes" } else { "no" }));
+    s.push_str(&format!("speaking: {}\n", if c.speaking { "yes" } else { "no" }));
+    s.push_str(&format!("game_mode: {}\n", if c.game_mode { "on" } else { "off" }));
     s.push_str(&format!("whisper-server: {}\n", if stt::server_ready(&c.cfg) { "ready" } else { "not ready" }));
     s.push_str(&format!("model: {} ({})\n", c.cfg.model.display(), if c.cfg.model.exists() { "ok" } else { "missing" }));
     s.push_str(&format!("engine: {}\n", c.cfg.engine));

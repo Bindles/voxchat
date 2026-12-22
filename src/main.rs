@@ -34,6 +34,8 @@ USAGE
   voxchat stop                    Stop speaking now
   voxchat mute [on|off|toggle]    Mute / unmute speech
   voxchat autoread [on|off|toggle]  Read new Freebuff Desktop replies
+  voxchat game [on|off|toggle]    Game mode (Caps Lock PTT off)
+  voxchat widget                  Open the small VoxChat widget (auto-read/game)
   voxchat vocab [show]            Show the whisper vocabulary hint and learned words
   voxchat vocab add WORD...       Add words to ~/.config/voxchat/vocab.txt
   voxchat vocab learn             Run a learning pass now (Freebuff text)
@@ -159,6 +161,14 @@ fn doctor() -> i32 {
     check(ws.exists(), "whisper-server", &ws.display().to_string());
     let wc = cfg.bin_dir.join("whisper-cli");
     check(wc.exists(), "whisper-cli", &wc.display().to_string());
+    let widget_bin = util::which("voxchat-widget");
+    check(
+        widget_bin.is_some(),
+        "widget",
+        &widget_bin
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "missing (run install.sh)".into()),
+    );
     let piper = tts::piper_bin(&cfg);
     if cfg.is_kokoro() {
         println!(
@@ -285,6 +295,82 @@ fn config_cmd(args: &[String]) -> i32 {
         Some(other) => {
             eprintln!("unknown config argument: {}", other);
             2
+        }
+    }
+}
+
+fn widget_running(pid_path: &std::path::Path) -> Option<u32> {
+    let pid: u32 = fs::read_to_string(pid_path).ok()?.trim().parse().ok()?;
+    let cmd = fs::read(format!("/proc/{}/cmdline", pid)).ok()?;
+    let cmd = String::from_utf8_lossy(&cmd);
+    if cmd.contains("voxchat-widget") {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+fn widget_cmd() -> i32 {
+    util::ensure_dir(&util::runtime_dir());
+    util::ensure_dir(&util::state_dir());
+    let pid_path = util::runtime_dir().join("widget.pid");
+    if let Some(pid) = widget_running(&pid_path) {
+        println!("VoxChat widget is already running (pid {})", pid);
+        return 0;
+    }
+    let exe = env::current_exe().ok();
+    let widget = exe
+        .as_ref()
+        .and_then(|p| p.parent().map(|d| d.join("voxchat-widget")))
+        .filter(|p| p.exists())
+        .or_else(|| util::which("voxchat-widget"));
+    let Some(widget) = widget else {
+        eprintln!("voxchat-widget binary not found; run install.sh");
+        return 1;
+    };
+    let log_path = util::state_dir().join("widget.log");
+    let log = match fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("cannot open {}: {}", log_path.display(), e);
+            return 1;
+        }
+    };
+    let log2 = match log.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("cannot open widget log: {}", e);
+            return 1;
+        }
+    };
+    let wayland = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-1".into());
+    let xdg = env::var("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|_| format!("/run/user/{}", unsafe { getuid() }));
+    let mut cmd = if util::which("setsid").is_some() {
+        let mut c = Command::new("setsid");
+        c.arg(&widget);
+        c
+    } else {
+        Command::new(&widget)
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log2))
+        .env("WAYLAND_DISPLAY", wayland)
+        .env("XDG_RUNTIME_DIR", xdg);
+    match cmd.spawn() {
+        Ok(child) => {
+            let _ = fs::write(&pid_path, format!("{}\n", child.id()));
+            println!("VoxChat widget started (pid {})", child.id());
+            0
+        }
+        Err(e) => {
+            eprintln!("cannot start voxchat-widget: {}", e);
+            1
         }
     }
 }
@@ -439,6 +525,7 @@ fn main() {
         Some("doctor") => doctor(),
         Some("config") => config_cmd(&args[1..]),
         Some("voices") => voices_cmd(),
+        Some("widget") => widget_cmd(),
         Some("vocab") => vocab_cmd(&args[1..]),
         Some("transcribe-file") => match args.get(1) {
             Some(p) => transcribe_file(p),
@@ -478,6 +565,7 @@ fn main() {
                 "speak-clipboard" | "read-clipboard" => "speak-clipboard".into(),
                 "stop" | "stop-speaking" | "hush" => "stop".into(),
                 "mute" => format!("mute {}", rest).trim().to_string(),
+                "game" => format!("game {}", rest).trim().to_string(),
                 "autoread" => format!("autoread {}", rest).trim().to_string(),
                 "shutdown" | "quit" => "shutdown".into(),
                 "reload" => "reload".into(),

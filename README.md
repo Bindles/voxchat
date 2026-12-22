@@ -24,7 +24,11 @@ Everything runs on this machine. No cloud. No accounts. No wrappers.
 
 | Hotkey | Action |
 | --- | --- |
-| Hold `SUPER + ALT + V` | Push-to-talk. Hold while talking, release to stop and type into the focused window |
+| Hold `Caps Lock` | Push-to-talk. Hold while talking, release to stop and type into the focused window. Caps Lock never types capitals (`caps:none`) |
+| Hold `SUPER + ALT + V` | Alternative push-to-talk key (same action) |
+| Double-tap `Caps Lock` | Toggle game mode. In game mode Caps Lock does nothing for VoxChat and the key goes to the game |
+| `SUPER + ALT + W` | Open the VoxChat widget (auto-read ON/OFF, speaking, game mode) |
+| `SUPER + ALT + G` | Toggle game mode (same as double-tap Caps Lock) |
 | `SUPER + ALT + R` | Read the selected text aloud |
 | `SUPER + ALT + C` | Read the clipboard aloud |
 | `SUPER + ALT + X` | Stop speaking now |
@@ -48,6 +52,50 @@ The daemon starts with Hyprland (`o.launch_on_start("voxchat daemon")` in
 `~/.config/hypr/autostart.lua`). Hotkey commands also auto-start it if needed.
 
 Logs: `~/.local/state/voxchat/voxchat.log` and `whisper-server.log`.
+
+## VoxChat widget (auto-read + game mode)
+
+`voxchat widget` opens a small dark floating panel (about 252 x 186, pinned
+above other windows on Hyprland via a window rule). It starts in under a
+second and stays light: it polls the daemon 4 times a second and repaints only
+when needed. The desktop entry is **VoxChat Widget** in your app launcher, and
+it also starts with Hyprland (`o.launch_on_start("voxchat widget")`).
+
+What it shows:
+
+- Header: `VoxChat` and a status dot with `idle` (green), `speaking` (amber),
+  `muted` (grey) or `daemon off` (grey).
+- A big **Auto-read: ON / OFF** button. One click toggles auto-read.
+- A big **Game mode: OFF / ON (PTT off)** button. One click toggles game mode.
+- Hints: `Hold Caps Lock to talk. Double-tap Caps Lock for game mode.` or,
+  in game mode, `Caps Lock PTT is off. Double-tap Caps Lock or click here to
+  leave game mode.`
+
+If the daemon is off, the widget shows **Start daemon** and can start it.
+
+## Caps Lock mic key and game mode
+
+Caps Lock is the main push-to-talk key. Two Hyprland settings make it safe:
+
+- `~/.config/hypr/input.lua` sets `kb_options = "caps:none"`, so Caps Lock is
+  no longer a caps modifier and never types capitals.
+- `~/.config/hypr/voxchat.lua` binds `Caps_Lock` with a non-consuming hold
+  bind: press = `voxchat ptt down`, release = `voxchat ptt up`. `SUPER + ALT +
+  V` stays as the alternative key.
+
+**Game mode** (`voxchat game on|off|toggle`, `SUPER + ALT + G`, the widget, or
+double-tap Caps Lock):
+
+- Push-to-talk is fully off. Caps Lock does nothing for VoxChat: no recording,
+  no mic capture, no whisper request, no typed text. Because the bind is
+  non-consuming and caps is `caps:none`, the key goes back to the game.
+- Single quick taps (under 350 ms) never dictate in normal mode either; two
+  quick taps within 450 ms toggle game mode.
+- To leave game mode: double-tap Caps Lock again, click **Game mode** in the
+  widget, press `SUPER + ALT + G`, or run `voxchat game off`. A desktop
+  notification says how to leave when game mode turns on.
+- The state is saved in `~/.config/voxchat/config` (`game_mode=true|false`) and
+  shown in `voxchat status` and the widget.
 
 ## Test the pieces
 
@@ -208,6 +256,9 @@ are skipped. It only reads local files and needs `node`.
 
 `voxchat autoread on|off|toggle` does the same, and the state is saved in the config.
 
+`voxchat game on|off|toggle` controls game mode and `voxchat widget` opens the
+widget (or reports its PID if it is already running).
+
 ## How it works
 
 ```
@@ -226,7 +277,8 @@ Files:
 
 - `src/main.rs` CLI + doctor; `src/daemon.rs` socket daemon, workers;
   `src/audio.rs` recording/normalize/WAV; `src/stt.rs` whisper-server HTTP +
-  whisper-cli fallback; `src/tts.rs` markdown cleanup + Kokoro worker/Piper;
+  whisper-cli fallback;   `src/tts.rs` markdown cleanup + Kokoro worker/Piper;
+  `src/bin/voxchat-widget.rs` egui/eframe widget (auto-read, speaking, game);
   `lib/kokoro-tts.py` Kokoro-82M ONNX worker; `src/inject.rs`
   wtype/clipboard; `src/vocab.rs` vocabulary hint + learning; `src/config.rs`
   settings; `src/util.rs` paths/log/notify.
@@ -239,7 +291,8 @@ Files:
 - `scripts/render-samples.sh` renders `samples/*.wav` with every installed voice.
 - `scripts/build-whisper.sh` builds whisper.cpp with Vulkan into `vendor/`.
 
-Installed files: `~/.local/bin/voxchat`,
+Installed files: `~/.local/bin/voxchat`, `~/.local/bin/voxchat-widget`,
+`~/.local/share/applications/voxchat-widget.desktop`,
 `~/.local/share/voxchat/{bin,models,models/kokoro,voices,kokoro-tts.py,freebuff-replies.cjs}`,
 `~/.local/share/voxchat/tools/{kokoro,piper-tts}` (uv-managed Python envs),
 `~/.config/voxchat/{config,vocab.txt}`, `~/.config/hypr/voxchat.lua`.

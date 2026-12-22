@@ -23,6 +23,8 @@ pub struct Config {
     pub normalize: bool,
     pub autoread: bool,
     pub muted: bool,
+    /// Game mode: Caps Lock push-to-talk is off (double-tap Caps Lock toggles).
+    pub game_mode: bool,
     pub notify: bool,
     pub length_scale: f32,
     pub max_record_secs: u64,
@@ -61,6 +63,8 @@ normalize=true
 # Read new Freebuff Desktop replies aloud when true.
 autoread=false
 muted=false
+# Game mode: push-to-talk (Caps Lock) is off. Double-tap Caps Lock toggles.
+game_mode=false
 # Desktop notifications for errors and toggles.
 notify=true
 # Voice speed: 1.0 normal, 0.9 faster, 1.15 slower.
@@ -119,6 +123,7 @@ impl Default for Config {
             normalize: get("normalize") != "false",
             autoread: get("autoread") == "true",
             muted: get("muted") == "true",
+            game_mode: get("game_mode") == "true",
             notify: get("notify") != "false",
             length_scale: get("length_scale").parse().unwrap_or(1.0),
             max_record_secs: get("max_record_secs").parse().unwrap_or(120),
@@ -197,6 +202,7 @@ impl Config {
         if let Some(v) = get("normalize") { cfg.normalize = v != "false"; }
         if let Some(v) = get("autoread") { cfg.autoread = v == "true"; }
         if let Some(v) = get("muted") { cfg.muted = v == "true"; }
+        if let Some(v) = get("game_mode") { cfg.game_mode = v == "true"; }
         if let Some(v) = get("notify") { cfg.notify = v != "false"; }
         if let Some(v) = get("length_scale") { cfg.length_scale = v.parse().unwrap_or(cfg.length_scale); }
         if let Some(v) = get("max_record_secs") { cfg.max_record_secs = v.parse().unwrap_or(cfg.max_record_secs); }

@@ -21,7 +21,23 @@ cargo build --release
 
 mkdir -p "$DATA/bin" "$DATA/models" "$DATA/voices" "$BIN" "$HYPR"
 install -m 755 "$ROOT/target/release/voxchat" "$BIN/voxchat"
+install -m 755 "$ROOT/target/release/voxchat-widget" "$BIN/voxchat-widget"
 install -m 644 "$ROOT/lib/freebuff-replies.cjs" "$DATA/freebuff-replies.cjs"
+
+# Desktop entry for the VoxChat widget (auto-read ON/OFF + game mode).
+APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$APPS"
+cat > "$APPS/voxchat-widget.desktop" <<'DESK'
+[Desktop Entry]
+Type=Application
+Name=VoxChat Widget
+Comment=Toggle VoxChat auto-read and game mode
+Exec=voxchat widget
+Icon=audio-headset
+Terminal=false
+Categories=Utility;AudioVideo;
+StartupNotify=false
+DESK
 
 # Personal vocabulary seed (never overwrite your own words).
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/voxchat"
@@ -110,7 +126,10 @@ cat > "$HYPR/voxchat.lua" <<'LUA'
 -- The daemon runs in the background; each bind sends one tiny socket command.
 local vox = (os.getenv("HOME") or "") .. "/.local/bin/voxchat"
 
--- Hold to talk, release to stop and type into the focused window.
+-- Caps Lock is the main mic key (caps:none is set in hypr/input.lua, so it
+-- never types capitals). non_consuming passes the key to games/apps too.
+o.bind_hold("Caps_Lock", "VoxChat: hold Caps Lock to talk", vox .. " ptt down", "VoxChat: stop and type", vox .. " ptt up", { ignore_mods = true, non_consuming = true })
+-- SUPER + ALT + V is the alternative push-to-talk key.
 o.bind_hold("SUPER + ALT + V", "VoxChat: push-to-talk", vox .. " ptt down", "VoxChat: stop and type", vox .. " ptt up")
 -- Read the selected text aloud.
 o.bind("SUPER + ALT + R", "VoxChat: read selection aloud", vox .. " speak-selection")
@@ -122,14 +141,37 @@ o.bind("SUPER + ALT + X", "VoxChat: stop speaking", vox .. " stop")
 o.bind("SUPER + ALT + SHIFT + X", "VoxChat: mute speech", vox .. " mute toggle")
 -- Read new Freebuff Desktop replies aloud (on/off).
 o.bind("SUPER + ALT + A", "VoxChat: auto-read Freebuff replies", vox .. " autoread toggle")
+-- Open the small VoxChat widget (auto-read ON/OFF, speaking, game mode).
+o.bind("SUPER + ALT + W", "VoxChat: open widget", vox .. " widget")
+-- Toggle game mode (Caps Lock push-to-talk fully off). Double-tap Caps Lock does the same.
+o.bind("SUPER + ALT + G", "VoxChat: toggle game mode", vox .. " game toggle")
+
+-- Keep the widget small, floating and pinned above other windows.
+o.window({ class = "^(voxchat-widget)$" }, { float = true, pin = true })
 LUA
+# Caps Lock must not act as a caps modifier. Set xkb option caps:none once.
+if [ -f "$HYPR/input.lua" ] && ! grep -q 'caps:none' "$HYPR/input.lua"; then
+  cat >> "$HYPR/input.lua" <<'LUA'
+
+-- VoxChat: Caps Lock is the push-to-talk key, not a caps modifier.
+-- It never types capital letters; see hypr/voxchat.lua for the hold binding.
+hl.config({
+  input = {
+    kb_options = "caps:none",
+  },
+})
+LUA
+fi
 if ! grep -q 'require("hypr.voxchat")' "$HYPR/hyprland.lua" 2>/dev/null; then
   printf '\n-- VoxChat voice-to-chat hotkeys.\nrequire("hypr.voxchat")\n' >> "$HYPR/hyprland.lua"
 fi
 
 # Autostart the daemon with Hyprland.
-if [ -f "$HYPR/autostart.lua" ] && ! grep -q 'voxchat' "$HYPR/autostart.lua"; then
+if [ -f "$HYPR/autostart.lua" ] && ! grep -q 'voxchat daemon' "$HYPR/autostart.lua"; then
   printf '\n-- VoxChat dictation/read-aloud daemon.\no.launch_on_start("voxchat daemon")\n' >> "$HYPR/autostart.lua"
+fi
+if [ -f "$HYPR/autostart.lua" ] && ! grep -q 'voxchat widget' "$HYPR/autostart.lua"; then
+  printf 'o.launch_on_start("voxchat widget")\n' >> "$HYPR/autostart.lua"
 fi
 
 # Start (or restart) now and reload Hyprland so hotkeys work at once.

@@ -10,3 +10,14 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[[bin]]
+name = "voxchat"
+path = "src/main.rs"
+
+[[bin]]
+name = "voxchat-widget"
+path = "src/bin/voxchat-widget.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
