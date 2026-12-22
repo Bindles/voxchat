@@ -16,6 +16,7 @@ Everything runs on this machine. No cloud. No accounts. No wrappers.
 | Noise gate | Silero VAD (`ggml-silero-v5.1.2.bin`) | Silence/noise gives no text instead of hallucinated words |
 | Voice out | Kokoro-82M (`kokoro-onnx` + ONNX Runtime on the RTX 3060, voice `af_heart`) + `paplay`; Piper as fallback | Natural warm voice, about 0.1-0.25 s to first audio on GPU |
 | Typing | `wtype` (Wayland virtual keyboard); clipboard paste fallback | Works in every focused window, including Electron |
+| Wake word (optional, off by default) | sherpa-onnx keyword spotting, Zipformer 3.3M English model + Silero VAD, CPU only | ~2% of one core and ~160 MB idle, no whisper until the wake word fires |
 | Read aloud | `wl-paste` (selection/clipboard), `paplay` | No app support needed |
 | Freebuff Desktop auto-read | Node watcher over Freebuff's local IndexedDB log | Reads completed replies straight from disk |
 | Vocabulary hint | `~/.config/voxchat/vocab.txt` + learned words, sent as whisper `prompt` | Names come out right at no real speed cost |
@@ -29,6 +30,7 @@ Everything runs on this machine. No cloud. No accounts. No wrappers.
 | Double-tap `Caps Lock` | Toggle game mode. In game mode Caps Lock does nothing for VoxChat and the key goes to the game |
 | `SUPER + ALT + W` | Open the VoxChat widget (auto-read ON/OFF, speaking, game mode) |
 | `SUPER + ALT + G` | Toggle game mode (same as double-tap Caps Lock) |
+| `SUPER + ALT + Z` | Toggle wake-word mode (off by default; phrase in config `wake_word`) |
 | `SUPER + ALT + R` | Read the selected text aloud |
 | `SUPER + ALT + C` | Read the clipboard aloud |
 | `SUPER + ALT + X` | Stop speaking now |
@@ -44,6 +46,7 @@ are not touched. All old shortcuts keep working.
 voxchat start          # start the background daemon
 voxchat status         # daemon state, last dictation and timings
 voxchat doctor         # check all tools, models and devices
+voxchat wake on|off|status   # wake-word mode and its state
 voxchat shutdown       # stop the daemon (also stops whisper-server)
 voxchat restart        # after config changes
 ```
@@ -53,9 +56,9 @@ The daemon starts with Hyprland (`o.launch_on_start("voxchat daemon")` in
 
 Logs: `~/.local/state/voxchat/voxchat.log` and `whisper-server.log`.
 
-## VoxChat widget (auto-read + game mode)
+## VoxChat widget (auto-read + game mode + wake mode)
 
-`voxchat widget` opens a small dark floating panel (about 252 x 186, pinned
+`voxchat widget` opens a small dark floating panel (about 252 x 240, pinned
 above other windows on Hyprland via a window rule). It starts in under a
 second and stays light: it polls the daemon 4 times a second and repaints only
 when needed. The desktop entry is **VoxChat Widget** in your app launcher, and
@@ -67,6 +70,9 @@ What it shows:
   `muted` (grey) or `daemon off` (grey).
 - A big **Auto-read: ON / OFF** button. One click toggles auto-read.
 - A big **Game mode: OFF / ON (PTT off)** button. One click toggles game mode.
+- A big **Wake mode: OFF / ON** button. One click toggles wake mode. While it
+  is on, a line below shows the state: `Wake: waiting for wake word` or
+  `Wake: listening... speak now`.
 - Hints: `Hold Caps Lock to talk. Double-tap Caps Lock for game mode.` or,
   in game mode, `Caps Lock PTT is off. Double-tap Caps Lock or click here to
   leave game mode.`
@@ -107,6 +113,83 @@ double-tap Caps Lock):
   game mode turns on.
 - The state is saved in `~/.config/voxchat/config` (`game_mode=true|false`) and
   shown in `voxchat status` and the widget.
+- Game mode also pauses wake-word listening (the wake worker is stopped) and
+  restarts it on the same wake word when game mode turns off.
+
+## Wake-word mode (optional, off by default)
+
+Push-to-talk (Caps Lock) stays the default and works whenever wake mode is off.
+Wake mode adds a hands-free trigger:
+
+1. The daemon runs a small CPU keyword spotter (`lib/wake-worker.py`,
+   sherpa-onnx `KeywordSpotter` with the 3.3M-parameter English BPE Zipformer
+   model `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` and its own
+   `parec` mic capture at 16 kHz mono). It reads 100 ms chunks and calls no
+   whisper model. The default wake phrase is **"pineapple"**.
+2. When the phrase fires, the widget state changes to **listening** and the
+   worker feeds audio to Silero VAD (`silero_vad.onnx`, 512-sample windows,
+   `min_silence_duration` from `wake_silence_ms`). It keeps about 1.5 s of
+   pre-roll from before the hit so the start of the sentence is not clipped.
+3. After about 1 s of silence (default 1000 ms), the worker sends the utterance
+   to VoxChat. The daemon runs the usual whisper.cpp Vulkan transcription,
+   removes the leading wake word (for example "Pineapple,"), types the rest into
+   the focused window, logs `wake dictated ...`, and the worker goes back to
+   waiting. Only then is the GPU whisper model used.
+
+Controls:
+
+```sh
+voxchat wake on       # start listening for the wake word
+voxchat wake off      # stop the worker (off)
+voxchat wake status   # wake: on (waiting|listening) or wake: off
+voxchat wake toggle   # same as SUPER + ALT + Z and the widget button
+```
+
+In wake mode: `voxchat status` shows `wake: on (waiting|listening)` or
+`wake: on (paused: game mode)`, and the widget shows the state line.
+The state is saved as `wake=true|false` in `~/.config/voxchat/config`.
+
+### Idle cost (measured on this PC)
+
+While waiting for the wake word with the default mic source, the wake worker
+(Python + sherpa-onnx KWS + Silero VAD) used about **1.9% of one CPU core**
+(19 CPU ticks in 10 s, 1 KWS thread) and about **149 MB RSS**; its `parec`
+child used about **0.1% of one core** and **8.7 MB RSS**. Whisper-server stays
+dormant in VRAM as usual. After the wake word, the whole round trip in the
+test was about **290 ms** (about 130 ms whisper STT, about 160 ms injection).
+The wake worker is stopped when wake mode is off and while game mode is on.
+
+### Change or pick a phrase
+
+```sh
+voxchat config set wake_word "hey pineapple"   # any English phrase
+voxchat wake off && voxchat wake on            # or voxchat restart
+# or in ~/.config/voxchat/config:
+# wake_word=hey pineapple
+# wake_silence_ms=1000
+```
+
+How it works: the worker tokenizes the phrase into BPE pieces with the model's
+`bpe.model` and `tokens.txt` (`sherpa_onnx.text2token`) and writes a temporary
+keyword line such as `▁PI NE A PP LE @PINEAPPLE`. **No training is needed** for
+any English word or phrase that the model's BPE vocabulary can spell. Prefer
+normal English words that appear in its training text; very short phrases or
+invented names may need a threshold tweak (`keywords-threshold` in the worker)
+or a model with the word. If you really need an unsupported custom word, the
+only heavier route would be training a new KWS model (sherpa-onnx KWS training
+recipes); this is not needed for "pineapple" or ordinary English phrases.
+The worker rejects random speech: the test phrase without the wake word ("I
+like fruit salad and bananas.") produced no wake event and no typed text.
+
+### Tested
+
+- Wake model with `--wav`: fires on "Pineapple. What is the weather in Berlin
+  today?" and not on random speech, a normal Kokoro voice sample or silence.
+- Live virtual mic end-to-end: random speech typed nothing; the wake phrase +
+  question typed **"what is the weather in Berlin today?"** into a focused
+  scratch text window, with the wake word stripped and the state returning to
+  waiting.
+- Game mode on paused the wake worker; game mode off restarted it.
 
 ## Test the pieces
 
@@ -176,6 +259,9 @@ Config file: `~/.config/voxchat/config` (key=value). Use
   VRAM, 0 % CPU idle) so the first word comes back in about 0.1 s. Set
   `use_server=false` to run one-shot `whisper-cli` per dictation (frees VRAM but
   adds about 1.5 s).
+- **Wake mode** (`wake=false`, `wake_word=pineapple`, `wake_silence_ms=1000`):
+  see the wake-word section above. Off by default; `wake_silence_ms` is the
+  silence after speech that ends a wake utterance.
 - **Noise gate** (`vad=true`): keeps silence and background noise from turning into
   text. Keep it on.
 - **Mic level** (`normalize=true`): normalizes each clip before STT.
@@ -296,8 +382,10 @@ Files:
 - `src/main.rs` CLI + doctor; `src/daemon.rs` socket daemon, workers;
   `src/audio.rs` recording/normalize/WAV; `src/stt.rs` whisper-server HTTP +
   whisper-cli fallback;   `src/tts.rs` markdown cleanup + Kokoro worker/Piper;
-  `src/bin/voxchat-widget.rs` egui/eframe widget (auto-read, speaking, game);
-  `lib/kokoro-tts.py` Kokoro-82M ONNX worker; `src/inject.rs`
+  `src/wake.rs` wake worker paths/checks; `src/bin/voxchat-widget.rs`
+  egui/eframe widget (auto-read, speaking, game, wake); `lib/wake-worker.py`
+  wake-word KWS + Silero VAD worker; `lib/kokoro-tts.py` Kokoro-82M ONNX worker;
+  `src/inject.rs`
   wtype/clipboard; `src/vocab.rs` vocabulary hint + learning; `src/config.rs`
   settings; `src/util.rs` paths/log/notify.
 - `lib/freebuff-replies.cjs` Freebuff Desktop reply watcher (`--watch` auto-read,
@@ -311,8 +399,8 @@ Files:
 
 Installed files: `~/.local/bin/voxchat`, `~/.local/bin/voxchat-widget`,
 `~/.local/share/applications/voxchat-widget.desktop`,
-`~/.local/share/voxchat/{bin,models,models/kokoro,voices,kokoro-tts.py,freebuff-replies.cjs}`,
-`~/.local/share/voxchat/tools/{kokoro,piper-tts}` (uv-managed Python envs),
+`~/.local/share/voxchat/{bin,models,models/kokoro,models/wake,voices,wake-worker.py,kokoro-tts.py,freebuff-replies.cjs}`,
+`~/.local/share/voxchat/tools/{kokoro,piper-tts,wake}` (uv-managed Python envs),
 `~/.config/voxchat/{config,vocab.txt}`, `~/.config/hypr/voxchat.lua`.
 State files: `~/.local/state/voxchat/{voxchat.log,whisper-server.log,
 vocab-learned.tsv,vocab-seen.txt}`.

@@ -25,6 +25,12 @@ pub struct Config {
     pub muted: bool,
     /// Game mode: Caps Lock push-to-talk is off (double-tap Caps Lock toggles).
     pub game_mode: bool,
+    /// Wake-word mode: always-on small KWS listens for `wake_word` on CPU.
+    pub wake: bool,
+    /// Phrase that starts dictation (default "pineapple").
+    pub wake_word: String,
+    /// Silence after speech (ms) that ends a wake-mode utterance.
+    pub wake_silence_ms: u64,
     pub notify: bool,
     pub length_scale: f32,
     pub max_record_secs: u64,
@@ -65,6 +71,13 @@ autoread=false
 muted=false
 # Game mode: push-to-talk (Caps Lock) is off. Double-tap Caps Lock toggles.
 game_mode=false
+# Wake-word mode (off by default). Small CPU keyword spotter listens for the
+# wake word, then whisper transcribes until about 1 s of silence.
+wake=false
+# Wake phrase (English words; any phrase the KWS BPE tokens can spell).
+wake_word=pineapple
+# Silence in ms after speech that ends a wake-mode utterance.
+wake_silence_ms=1000
 # Desktop notifications for errors and toggles.
 notify=true
 # Voice speed: 1.0 normal, 0.9 faster, 1.15 slower.
@@ -124,6 +137,16 @@ impl Default for Config {
             autoread: get("autoread") == "true",
             muted: get("muted") == "true",
             game_mode: get("game_mode") == "true",
+            wake: get("wake") == "true",
+            wake_word: {
+                let w = get("wake_word");
+                if w.trim().is_empty() {
+                    "pineapple".into()
+                } else {
+                    w
+                }
+            },
+            wake_silence_ms: get("wake_silence_ms").parse().unwrap_or(1000),
             notify: get("notify") != "false",
             length_scale: get("length_scale").parse().unwrap_or(1.0),
             max_record_secs: get("max_record_secs").parse().unwrap_or(120),
@@ -203,6 +226,9 @@ impl Config {
         if let Some(v) = get("autoread") { cfg.autoread = v == "true"; }
         if let Some(v) = get("muted") { cfg.muted = v == "true"; }
         if let Some(v) = get("game_mode") { cfg.game_mode = v == "true"; }
+        if let Some(v) = get("wake") { cfg.wake = v == "true"; }
+        if let Some(v) = get("wake_word") { if !v.trim().is_empty() { cfg.wake_word = v; } }
+        if let Some(v) = get("wake_silence_ms") { cfg.wake_silence_ms = v.parse().unwrap_or(cfg.wake_silence_ms); }
         if let Some(v) = get("notify") { cfg.notify = v != "false"; }
         if let Some(v) = get("length_scale") { cfg.length_scale = v.parse().unwrap_or(cfg.length_scale); }
         if let Some(v) = get("max_record_secs") { cfg.max_record_secs = v.parse().unwrap_or(cfg.max_record_secs); }

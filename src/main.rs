@@ -6,6 +6,7 @@ mod stt;
 mod tts;
 mod util;
 mod vocab;
+mod wake;
 
 use config::Config;
 use std::env;
@@ -35,6 +36,7 @@ USAGE
   voxchat mute [on|off|toggle]    Mute / unmute speech
   voxchat autoread [on|off|toggle]  Read new Freebuff Desktop replies
   voxchat game [on|off|toggle]    Game mode (Caps Lock PTT off)
+  voxchat wake [on|off|toggle|status]  Wake-word mode (phrase in config wake_word)
   voxchat widget                  Open the small VoxChat widget (auto-read/game)
   voxchat vocab [show]            Show the whisper vocabulary hint and learned words
   voxchat vocab add WORD...       Add words to ~/.config/voxchat/vocab.txt
@@ -168,6 +170,40 @@ fn doctor() -> i32 {
         &widget_bin
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "missing (run install.sh)".into()),
+    );
+    let wake_py = wake::python(&cfg);
+    check(
+        wake_py.is_some(),
+        "wake runtime",
+        &wake_py
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "missing (run install.sh)".into()),
+    );
+    let wake_script = wake::script(&cfg);
+    check(
+        wake_script.exists(),
+        "wake worker",
+        &wake_script.display().to_string(),
+    );
+    let wake_kws = wake::kws_dir(&cfg);
+    check(
+        wake_kws.is_some(),
+        "wake kws model",
+        &wake_kws
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "missing (run install.sh)".into()),
+    );
+    let wake_vad = wake::vad_model(&cfg);
+    check(
+        wake_vad.is_file(),
+        "wake silero vad",
+        &wake_vad.display().to_string(),
+    );
+    println!(
+        "INFO {:<22} {} (phrase: {})",
+        "wake mode",
+        if cfg.wake { "on" } else { "off" },
+        cfg.wake_word
     );
     let piper = tts::piper_bin(&cfg);
     if cfg.is_kokoro() {
@@ -568,6 +604,7 @@ fn main() {
                 "stop" | "stop-speaking" | "hush" => "stop".into(),
                 "mute" => format!("mute {}", rest).trim().to_string(),
                 "game" => format!("game {}", rest).trim().to_string(),
+                "wake" => format!("wake {}", rest).trim().to_string(),
                 "autoread" => format!("autoread {}", rest).trim().to_string(),
                 "shutdown" | "quit" => "shutdown".into(),
                 "reload" => "reload".into(),

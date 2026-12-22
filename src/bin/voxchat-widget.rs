@@ -32,6 +32,8 @@ struct State {
     speaking: bool,
     game: bool,
     muted: bool,
+    wake: bool,
+    wake_state: String,
 }
 
 impl State {
@@ -47,6 +49,8 @@ impl State {
                             "speaking" => self.speaking = on,
                             "game" => self.game = on,
                             "muted" => self.muted = on,
+                            "wake" => self.wake = on,
+                            "wake_state" => self.wake_state = v.to_string(),
                             _ => {}
                         }
                     }
@@ -185,6 +189,28 @@ impl eframe::App for Widget {
                 }
                 ui.add_space(4.0);
 
+                ui.add_space(6.0);
+
+                // Wake mode toggle.
+                let wk_btn = if self.st.wake {
+                    egui::Button::new(
+                        egui::RichText::new("Wake mode: ON").size(15.0).strong(),
+                    )
+                    .fill(egui::Color32::from_rgb(36, 84, 132))
+                } else {
+                    egui::Button::new(
+                        egui::RichText::new("Wake mode: OFF").size(15.0).strong(),
+                    )
+                    .fill(egui::Color32::from_rgb(52, 56, 68))
+                };
+                if ui
+                    .add_sized([ui.available_width(), 34.0], wk_btn)
+                    .clicked()
+                {
+                    self.act("wake toggle");
+                }
+                ui.add_space(4.0);
+
                 if self.st.game {
                     ui.label(
                         egui::RichText::new(
@@ -192,6 +218,26 @@ impl eframe::App for Widget {
                         )
                         .size(11.5)
                         .color(egui::Color32::from_rgb(255, 190, 120)),
+                    );
+                } else if self.st.wake {
+                    let (txt, col) = if self.st.wake_state == "listening" {
+                        (
+                            "Wake: listening... speak now",
+                            egui::Color32::from_rgb(255, 176, 64),
+                        )
+                    } else {
+                        (
+                            "Wake: waiting for wake word",
+                            egui::Color32::from_rgb(130, 190, 255),
+                        )
+                    };
+                    ui.label(egui::RichText::new(txt).size(11.5).color(col));
+                    ui.label(
+                        egui::RichText::new(
+                            "Hold Caps Lock to talk. Double-tap Caps Lock for game mode.",
+                        )
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(150, 156, 170)),
                     );
                 } else {
                     ui.label(
@@ -219,8 +265,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("VoxChat")
             .with_app_id("voxchat-widget")
-            .with_inner_size([252.0, 186.0])
-            .with_min_inner_size([228.0, 160.0])
+            .with_inner_size([252.0, 240.0])
+            .with_min_inner_size([228.0, 210.0])
             .with_resizable(false)
             .with_always_on_top(),
         ..Default::default()

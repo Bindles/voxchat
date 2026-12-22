@@ -88,6 +88,34 @@ for f in kokoro-v1.0.onnx voices-v1.0.bin; do
   fi
 done
 
+# Wake-word engine (sherpa-onnx KWS 3.3M + Silero VAD, CPU only).
+WAKE_DIR="$DATA/tools/wake"
+if [ ! -x "$WAKE_DIR/bin/python" ]; then
+  say "Installing wake-word runtime with uv (sherpa-onnx, CPU)..."
+  if command -v uv >/dev/null 2>&1; then
+    uv venv --python 3.12 "$WAKE_DIR"
+    uv pip install --python "$WAKE_DIR/bin/python" sherpa-onnx numpy click sentencepiece pypinyin
+  else
+    say "ERROR: uv is needed to install the wake-word runtime."
+    exit 1
+  fi
+fi
+install -m 644 "$ROOT/lib/wake-worker.py" "$DATA/wake-worker.py"
+mkdir -p "$DATA/models/wake"
+KWS_DIR="sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+if [ ! -f "$DATA/models/wake/$KWS_DIR/tokens.txt" ]; then
+  say "Downloading wake-word KWS model (17 MB)..."
+  curl -fL --progress-bar -o "$DATA/models/wake/kws.tar.bz2" \
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/$KWS_DIR.tar.bz2"
+  tar xjf "$DATA/models/wake/kws.tar.bz2" -C "$DATA/models/wake"
+  rm -f "$DATA/models/wake/kws.tar.bz2"
+fi
+if [ ! -f "$DATA/models/wake/silero_vad.onnx" ]; then
+  say "Downloading Silero VAD model..."
+  curl -fL -sS -o "$DATA/models/wake/silero_vad.onnx" \
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+fi
+
 # Piper TTS (Python package in its own local tool env; fallback engine).
 if [ ! -x "$DATA/bin/piper" ] || [ ! -e "$DATA/bin/piper" ]; then
   say "Installing Piper TTS with uv..."
@@ -145,6 +173,8 @@ o.bind("SUPER + ALT + A", "VoxChat: auto-read Freebuff replies", vox .. " autore
 o.bind("SUPER + ALT + W", "VoxChat: open widget", vox .. " widget")
 -- Toggle game mode (Caps Lock push-to-talk fully off). Double-tap Caps Lock does the same.
 o.bind("SUPER + ALT + G", "VoxChat: toggle game mode", vox .. " game toggle")
+-- Toggle wake-word mode (off by default; phrase in config wake_word).
+o.bind("SUPER + ALT + Z", "VoxChat: toggle wake mode", vox .. " wake toggle")
 
 -- Keep the widget small, floating and pinned above other windows.
 o.window({ class = "^(voxchat-widget)$" }, { float = true, pin = true })
