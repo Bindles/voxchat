@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# VoxChat installer for this PC (Arch/Omarchy + Hyprland/Wayland).
+# Re-runnable: builds the binary, copies files, downloads missing models,
+# wires Hyprland hotkeys and autostart. It never touches other apps' config.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}/voxchat"
+BIN="$HOME/.local/bin"
+HYPR="$HOME/.config/hypr"
+MODEL="ggml-small.en-q5_1.bin"
+VOICE="en_US-lessac-high"
+HF_MODEL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$MODEL"
+HF_VOICE="https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/high"
+
+say() { printf '\033[1;36m[voxchat]\033[0m %s\n' "$*"; }
+
+say "Building voxchat (release)..."
+cd "$ROOT"
+cargo build --release
+
+mkdir -p "$DATA/bin" "$DATA/models" "$DATA/voices" "$BIN" "$HYPR"
+install -m 755 "$ROOT/target/release/voxchat" "$BIN/voxchat"
+install -m 644 "$ROOT/lib/freebuff-replies.cjs" "$DATA/freebuff-replies.cjs"
+
+# Personal vocabulary seed (never overwrite your own words).
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/voxchat"
+mkdir -p "$CONF"
+if [ ! -f "$CONF/vocab.txt" ] && [ -f "$ROOT/vocab.txt" ]; then
+  install -m 644 "$ROOT/vocab.txt" "$CONF/vocab.txt"
+  say "Installed seed vocabulary at $CONF/vocab.txt"
+fi
+
+# whisper.cpp binaries (Vulkan build preferred; already built in vendor/).
+if [ -x "$ROOT/vendor/whisper.cpp/build/bin/whisper-server" ]; then
+  for f in whisper-server whisper-cli; do
+    install -m 755 "$ROOT/vendor/whisper.cpp/build/bin/$f" "$DATA/bin/$f"
+  done
+  for lib in "$ROOT"/vendor/whisper.cpp/build/bin/lib*.so*; do
+    cp -a "$lib" "$DATA/bin/"
+  done
+  say "whisper.cpp binaries installed (Vulkan GPU build)."
+else
+  say "WARNING: whisper.cpp build not found in vendor/whisper.cpp/build/bin."
+  say "         Build it with: scripts/build-whisper.sh"
+fi
+
+# Piper TTS (Python package in its own local tool env).
+if [ ! -x "$DATA/bin/piper" ] || [ ! -e "$DATA/bin/piper" ]; then
+  say "Installing Piper TTS with uv..."
+  if command -v uv >/dev/null 2>&1; then
+    UV_TOOL_DIR="$DATA/tools" UV_TOOL_BIN_DIR="$DATA/bin" uv tool install piper-tts
+  else
+    say "ERROR: uv is needed to install piper-tts. Install uv or python-pip."
+    exit 1
+  fi
+fi
+
+# Models.
+if [ ! -f "$DATA/models/$MODEL" ]; then
+  say "Downloading whisper model $MODEL..."
+  curl -fL --progress-bar -o "$DATA/models/$MODEL.part" "$HF_MODEL"
+  mv "$DATA/models/$MODEL.part" "$DATA/models/$MODEL"
+fi
+VAD="ggml-silero-v5.1.2.bin"
+if [ ! -f "$DATA/models/$VAD" ]; then
+  say "Downloading Silero VAD model..."
+  curl -fL -sS -o "$DATA/models/$VAD" "https://huggingface.co/ggml-org/whisper-vad/resolve/main/$VAD"
+fi
+if [ ! -f "$DATA/voices/$VOICE.onnx" ]; then
+  say "Downloading Piper voice $VOICE..."
+  curl -fL --progress-bar -o "$DATA/voices/$VOICE.onnx.part" "$HF_VOICE/$VOICE.onnx"
+  mv "$DATA/voices/$VOICE.onnx.part" "$DATA/voices/$VOICE.onnx"
+  curl -fL -sS -o "$DATA/voices/$VOICE.onnx.json" "$HF_VOICE/$VOICE.onnx.json"
+fi
+
+# Config file.
+"$BIN/voxchat" config >/dev/null
+
+# Hyprland hotkeys.
+cat > "$HYPR/voxchat.lua" <<'LUA'
+-- VoxChat voice-to-chat hotkeys.
+-- The daemon runs in the background; each bind sends one tiny socket command.
+local vox = (os.getenv("HOME") or "") .. "/.local/bin/voxchat"
+
+-- Hold to talk, release to stop and type into the focused window.
+o.bind_hold("SUPER + ALT + V", "VoxChat: push-to-talk", vox .. " ptt down", "VoxChat: stop and type", vox .. " ptt up")
+-- Read the selected text aloud.
+o.bind("SUPER + ALT + R", "VoxChat: read selection aloud", vox .. " speak-selection")
+-- Read the clipboard aloud.
+o.bind("SUPER + ALT + C", "VoxChat: read clipboard aloud", vox .. " speak-clipboard")
+-- Stop speaking now.
+o.bind("SUPER + ALT + X", "VoxChat: stop speaking", vox .. " stop")
+-- Mute / unmute speech.
+o.bind("SUPER + ALT + SHIFT + X", "VoxChat: mute speech", vox .. " mute toggle")
+-- Read new Freebuff Desktop replies aloud (on/off).
+o.bind("SUPER + ALT + A", "VoxChat: auto-read Freebuff replies", vox .. " autoread toggle")
+LUA
+if ! grep -q 'require("hypr.voxchat")' "$HYPR/hyprland.lua" 2>/dev/null; then
+  printf '\n-- VoxChat voice-to-chat hotkeys.\nrequire("hypr.voxchat")\n' >> "$HYPR/hyprland.lua"
+fi
+
+# Autostart the daemon with Hyprland.
+if [ -f "$HYPR/autostart.lua" ] && ! grep -q 'voxchat' "$HYPR/autostart.lua"; then
+  printf '\n-- VoxChat dictation/read-aloud daemon.\no.launch_on_start("voxchat daemon")\n' >> "$HYPR/autostart.lua"
+fi
+
+# Start (or restart) now and reload Hyprland so hotkeys work at once.
+"$BIN/voxchat" restart
+if command -v hyprctl >/dev/null 2>&1 && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+  hyprctl reload >/dev/null 2>&1 || true
+fi
+
+say "Done."
+"$BIN/voxchat" doctor || true

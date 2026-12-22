@@ -1,0 +1,247 @@
+# VoxChat
+
+Fast local voice-to-chat for this PC (Omarchy 4.6 / Arch, Hyprland + Wayland).
+Hold one key, talk, release: your words appear in whatever window has focus
+(Freebuff Desktop, FreeCode Desktop, Freebuff CLI in a terminal, browsers, editors).
+A second set of keys reads replies and selections aloud in a natural local voice.
+
+Everything runs on this machine. No cloud. No accounts. No wrappers.
+
+## Stack
+
+| Part | Choice | Why |
+| --- | --- | --- |
+| Core | One small Rust binary (`voxchat`, std only, ~3 MB RAM idle) | Fast start, low idle use |
+| Speech-to-text | whisper.cpp server, Vulkan GPU build, `ggml-small.en-q5_1` | RTX 3060 Vulkan: ~110 ms per 6.5 s clip |
+| Noise gate | Silero VAD (`ggml-silero-v5.1.2.bin`) | Silence/noise gives no text instead of hallucinated words |
+| Voice out | Piper TTS (`piper-tts`, `en_US-lessac-high`) + `paplay` | Natural local voice, fast CPU synthesis |
+| Typing | `wtype` (Wayland virtual keyboard); clipboard paste fallback | Works in every focused window, including Electron |
+| Read aloud | `wl-paste` (selection/clipboard), `paplay` | No app support needed |
+| Freebuff Desktop auto-read | Node watcher over Freebuff's local IndexedDB log | Reads completed replies straight from disk |
+| Vocabulary hint | `~/.config/voxchat/vocab.txt` + learned words, sent as whisper `prompt` | Names come out right at no real speed cost |
+
+## Hotkeys (Hyprland, in `~/.config/hypr/voxchat.lua`)
+
+| Hotkey | Action |
+| --- | --- |
+| Hold `SUPER + ALT + V` | Push-to-talk. Hold while talking, release to stop and type into the focused window |
+| `SUPER + ALT + R` | Read the selected text aloud |
+| `SUPER + ALT + C` | Read the clipboard aloud |
+| `SUPER + ALT + X` | Stop speaking now |
+| `SUPER + ALT + SHIFT + X` | Mute / unmute speech |
+| `SUPER + ALT + A` | Auto-read new Freebuff Desktop replies (on/off, default off) |
+
+The existing Omarchy/Superwhisper dictation keys (`ALT + SPACE`, right Alt, F9)
+are not touched. All old shortcuts keep working.
+
+## Start, stop, check
+
+```sh
+voxchat start          # start the background daemon
+voxchat status         # daemon state, last dictation and timings
+voxchat doctor         # check all tools, models and devices
+voxchat shutdown       # stop the daemon (also stops whisper-server)
+voxchat restart        # after config changes
+```
+
+The daemon starts with Hyprland (`o.launch_on_start("voxchat daemon")` in
+`~/.config/hypr/autostart.lua`). Hotkey commands also auto-start it if needed.
+
+Logs: `~/.local/state/voxchat/voxchat.log` and `whisper-server.log`.
+
+## Test the pieces
+
+```sh
+voxchat speak "Hello Nick. **VoxChat** is ready."   # read text aloud (markdown cleaned)
+voxchat stop                                          # stop speaking
+voxchat speak-clipboard                               # read clipboard
+voxchat config set inject_mode paste                  # switch to clipboard paste
+  voxchat transcribe-file /path/clip.wav                # test STT on a 16 kHz mono WAV
+voxchat vocab                                          # show the current hint
+voxchat vocab add Kubernetes Zed                        # add words by hand
+voxchat vocab learn                                    # learn from Freebuff text now
+```
+
+## Tuning speed and quality
+
+Config file: `~/.config/voxchat/config` (key=value). Use
+`voxchat config set KEY VALUE` or edit it, then `voxchat restart`.
+
+- **Model** (`model=`): default `ggml-small.en-q5_1.bin` (190 MB, fastest good English).
+  More accurate, still fast on the RTX 3060:
+  - `ggml-medium.en-q5_0.bin` (about 540 MB)
+  - `ggml-large-v3-turbo-q5_0.bin` (multilingual, about 550 MB)
+  Download into `~/.local/share/voxchat/models/` from
+  `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/<file>`, then
+  `voxchat config set model <file>` and `voxchat restart`.
+- **Voice** (`voice=`): default `en_US-lessac-high` (clear female). `en_US-ryan-high`
+  (male) is also installed. Any Piper `.onnx` voice works: put `<name>.onnx` and
+  `<name>.onnx.json` in `~/.local/share/voxchat/voices/` and set `voice=<name>`.
+- **Voice speed** (`length_scale=`): `1.0` normal, `0.9` faster, `1.15` slower.
+- **GPU/CPU** (`whisper_threads=6`): the Vulkan backend uses the RTX 3060; the CPU
+  thread count matters only if the GPU is unavailable or `use_server=false`.
+- **VRAM vs latency** (`use_server=true`): whisper-server stays loaded (about 1.3 GB
+  VRAM, 0 % CPU idle) so the first word comes back in about 0.1 s. Set
+  `use_server=false` to run one-shot `whisper-cli` per dictation (frees VRAM but
+  adds about 1.5 s).
+- **Noise gate** (`vad=true`): keeps silence and background noise from turning into
+  text. Keep it on.
+- **Mic level** (`normalize=true`): normalizes each clip before STT.
+- **Mic choice** (`source=`): empty means the system default source. Put a PipeWire
+  node name from `pactl list sources short` to use a specific microphone.
+- **Injection** (`inject_mode=type|paste`): `type` (default) types the words
+  directly with wtype. `paste` copies to the clipboard, sends Ctrl+V and restores
+  your clipboard. Use `paste` if an app ever ignores typed keys. Terminal apps
+  paste with Ctrl+Shift+V, so `type` is the right choice for Freebuff CLI.
+- **Max length** (`max_record_secs=120`): safety stop for a stuck key.
+- **Vocabulary hint** (`vocab=true`, `vocab_max_words=120`): sends your names and
+  terms to whisper as an initial prompt on each dictation. Keep the cap at 120
+  words or less so whisper stays fast. `vocab=false` turns the hint off.
+- **Learning** (`learn=true`, `learn_interval=300`): background learning of new
+  words from Freebuff Desktop text (every 5 min) and from your post-dictation
+  fixes. `learn=false` stops all learning; your words stay.
+
+## Personal vocabulary that learns your words
+
+Whisper mishears names: on this PC it wrote "Fox chat" for VoxChat, "Allmarkey"
+for Omarchy and "Hypeland" for Hyprland. VoxChat fixes this with a short hint
+(whisper's initial prompt) built from two files:
+
+- **`~/.config/voxchat/vocab.txt`** - your words, one per line (`#` for
+  comments). Installed with a seed list: Bindles, Nick, VoxChat, Omarchy, Arch,
+  Hyprland, Wayland, Freebuff, FreeCode, Buffy, BuffDeck, ProjMap, Alienware,
+  Legion, Asus, piper, whisper, Rust, Tauri, Quickshell, Electron, Vulkan,
+  PipeWire, Silero, wtype, wl-copy, paplay, ggml, GitHub and more. Edit it or
+  run `voxchat vocab add WORD`.
+- **`~/.local/state/voxchat/vocab-learned.tsv`** - words VoxChat learns by
+  itself, with a count and last-seen time.
+
+On every dictation the daemon rebuilds the hint: seed words first, then learned
+words sorted by how often and how recently they appeared. It removes duplicates,
+skips one-letter typos of known words, and stops at `vocab_max_words` words
+(default 120, max 200). The hint is sent as the `prompt` field to whisper-server
+(or `--prompt` for whisper-cli). Example:
+
+```
+Hi there. Names: Bindles, Nick, VoxChat, Omarchy, Arch, Hyprland, ... , Node.js.
+```
+
+### How it learns (two cheap, local ways)
+
+1. **Words you type in Freebuff Desktop.** Every `learn_interval` seconds (default
+   300) the daemon runs `freebuff-replies.cjs --texts`. It reads the same local
+   IndexedDB logs as auto-read and returns the prompt previews of your recent
+   Freebuff runs. VoxChat keeps names that look like products, tools or people
+   (CamelCase, dotted or numbered names such as `Node.js`; or a capitalized word
+   that repeats). Common English words, plain lowercase words and near-typos of
+   known words are ignored. Each run is tracked in
+   `~/.local/state/voxchat/vocab-seen.txt` so words are not counted twice.
+2. **Your fixes after dictation.** After each dictation, VoxChat watches the
+   clipboard and primary selection for about 8 seconds. If you select a word
+   (double-click) or copy a fixed sentence that contains a word which was not in
+   the dictated text, that word is learned. The daemon logs
+   `learned from correction: WORD`.
+
+No model download, no cloud, and the job is idle between passes. The hint is
+re-read for each dictation, so new words work at once without a restart.
+
+### Inspect and clear
+
+```sh
+voxchat vocab            # current hint, learned words, counts, age
+voxchat vocab learn      # run a Freebuff learning pass now
+voxchat vocab add WORD   # add your own word to vocab.txt
+voxchat vocab clear      # forget all learned words
+voxchat vocab clear all  # forget learned words and reset vocab.txt to the seed
+```
+
+`voxchat status` shows `vocab: N hint words (M learned), learning: on|off`.
+
+### Measured result on this PC
+
+Prompt: "Hi Bindles, open VoxChat on Omarchy and check Freebuff, Hyprland, Rust,
+Quickshell and whisper." (Piper TTS sample, whisper `small.en-q5_1`, RTX 3060 Vulkan):
+
+| Hint | Transcript | Warm time |
+| --- | --- | --- |
+| off | Hi Bindles! Open Fox chat on Allmarkey and check Freebuff, Hypeland, Rust, Quickshell and Whisper. | 0.134 s |
+| on (55 words) | Hi Bindles, open VoxChat on Omarchy and check Freebuff, Hyprland, Rust, Quickshell and Whisper. | 0.152 s |
+
+VoxChat, Omarchy and Hyprland are correct with the hint. Cost: about 15 ms
+(about 10 %) per dictation. The hint cap keeps that cost flat as the list grows.
+
+## Freebuff Desktop auto-read (optional)
+
+`SUPER + ALT + A` turns it on. While on, a small Node watcher
+(`~/.local/share/voxchat/freebuff-replies.cjs`) watches the local IndexedDB
+write-ahead logs that the Freebuff Desktop web app keeps under
+`~/.config/Freebuff/Partitions/freebuff-hosted-*/IndexedDB/`. It finds newly
+completed assistant replies, prints them to the daemon, and the daemon cleans the
+markdown and reads them with Piper. Replies that existed before you turned it on
+are skipped. It only reads local files and needs `node`.
+
+`voxchat autoread on|off|toggle` does the same, and the state is saved in the config.
+
+## How it works
+
+```
+Hyprland hotkey -> voxchat CLI -> Unix socket -> daemon
+  ptt down  -> pw-record (s16le, 16 kHz mono) into memory
+  ptt up    -> gain normalize -> WAV -> POST http://127.0.0.1:8178/inference
+            -> vocabulary hint (vocab.txt + learned words) -> whisper-server
+               (Vulkan GPU + Silero VAD) -> text
+            -> wtype (or wl-copy + Ctrl+V) types into the focused window
+  speak     -> markdown cleaner -> sentence chunks -> piper -> paplay
+  stop      -> kills current piper/paplay child (SIGTERM)
+```
+
+Files:
+
+- `src/main.rs` CLI + doctor; `src/daemon.rs` socket daemon, workers;
+  `src/audio.rs` recording/normalize/WAV; `src/stt.rs` whisper-server HTTP +
+  whisper-cli fallback; `src/tts.rs` markdown cleanup + Piper; `src/inject.rs`
+  wtype/clipboard; `src/vocab.rs` vocabulary hint + learning; `src/config.rs`
+  settings; `src/util.rs` paths/log/notify.
+- `lib/freebuff-replies.cjs` Freebuff Desktop reply watcher (`--watch` auto-read,
+  `--texts` typed text for vocabulary learning).
+- `vocab.txt` seed vocabulary (installed to `~/.config/voxchat/vocab.txt`).
+- `site/index.html` landing page; `docs/blog-post.md` how it was built and why it is fast.
+- `install.sh` build + install + models + hotkeys + autostart.
+- `scripts/build-whisper.sh` builds whisper.cpp with Vulkan into `vendor/`.
+
+Installed files: `~/.local/bin/voxchat`,
+`~/.local/share/voxchat/{bin,models,voices,freebuff-replies.cjs}`,
+`~/.config/voxchat/{config,vocab.txt}`, `~/.config/hypr/voxchat.lua`.
+State files: `~/.local/state/voxchat/{voxchat.log,whisper-server.log,
+vocab-learned.tsv,vocab-seen.txt}`.
+
+## Upgrade check before building from source
+
+`scripts/build-whisper.sh` fetches whisper.cpp, Vulkan-Headers and SPIRV-Headers
+into `vendor/` and builds with `-DGGML_VULKAN=ON` using the installed `glslc`
+(shaderc). No root packages were installed: Vulkan headers come from the fetched
+copy, and Piper runs from a `uv tool` environment inside
+`~/.local/share/voxchat/tools/`.
+
+## Windows later
+
+The core is split by capability, not by OS: recording, transcription, speech,
+injection and the config/cleanup logic sit behind small command adapters. For a
+Windows build, add a transport module (localhost TCP or named pipe instead of the
+Unix socket), a WASAPI recorder, `SendInput`/clipboard injection and a DirectShow
+or WAV player; whisper.cpp (Vulkan/CUDA) and Piper both have Windows builds. The
+whisper-server HTTP protocol and the `freebuff-replies.cjs` watcher are portable.
+
+## Notes
+
+- The default microphone on this PC (`USB Camera` mono) currently delivers a loud
+  constant hiss (clipped at full scale), so the VAD gate is important. If live
+  dictation misses your voice, pick another source in `source=` or lower the
+  camera mic gain, then check `voxchat status` / the log.
+- Freebuff CLI in a terminal is plain typing, so it works like any terminal.
+  Freebuff Desktop and FreeCode Desktop are Wayland Electron windows and accept
+  the same wtype input. If one ever ignores typed keys, switch to
+  `inject_mode=paste`.
+- Auto-read targets Freebuff Desktop (the hosted web app logs). FreeCode Desktop
+  and Freebuff CLI replies are read with `SUPER + ALT + R` (select text) or
+  `SUPER + ALT + C` (copy text) for now.

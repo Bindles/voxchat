@@ -1,0 +1,45 @@
+# VoxChat vocabulary - words whisper should know.
+# One word or short phrase per line. Lines starting with # are comments.
+# Seeded on install; add your own words here or run: voxchat vocab add WORD
+Bindles
+Nick
+VoxChat
+Omarchy
+Arch
+Linux
+Hyprland
+Wayland
+Freebuff
+Freebuff Desktop
+FreeCode
+FreeCode Desktop
+Buffy
+BuffDeck
+ProjMap
+Alienware
+Legion
+Asus
+piper
+whisper
+whisper.cpp
+whisper-server
+Whisper Flow
+Rust
+Tauri
+Quickshell
+Electron
+Vulkan
+PipeWire
+PulseAudio
+Silero
+wtype
+wl-copy
+wl-paste
+paplay
+pw-record
+pw-play
+IndexedDB
+glslc
+shaderc
+ggml
+GitHub

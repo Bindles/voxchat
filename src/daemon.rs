@@ -1,0 +1,764 @@
+use crate::config::Config;
+use crate::util;
+use crate::{audio, inject, stt, tts, vocab};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct DictJob {
+    wav: Vec<u8>,
+    #[allow(dead_code)]
+    dur_ms: u64,
+    #[allow(dead_code)]
+    rate: u32,
+}
+
+struct SpeakJob {
+    text: String,
+    source: &'static str,
+    gen: u64,
+}
+
+struct Core {
+    cfg: Config,
+    recording: Option<audio::Recording>,
+    rec_id: u64,
+    muted: bool,
+    autoread: bool,
+    tts_gen: u64,
+    tts_counter: u64,
+    slot: audio::PlayerSlot,
+    whisper_child: Option<Child>,
+    fb_child: Option<Child>,
+    fb_gen: u64,
+    started: Instant,
+    last_text: String,
+    last_stt_ms: u128,
+    last_total_ms: u128,
+    last_inject: String,
+    dictations: u64,
+    speak_count: u64,
+}
+
+impl Core {
+    fn new(cfg: Config) -> Core {
+        let muted = cfg.muted;
+        let autoread = cfg.autoread;
+        Core {
+            cfg,
+            recording: None,
+            rec_id: 0,
+            muted,
+            autoread,
+            tts_gen: 0,
+            tts_counter: 0,
+            slot: audio::PlayerSlot::default(),
+            whisper_child: None,
+            fb_child: None,
+            fb_gen: 0,
+            started: Instant::now(),
+            last_text: String::new(),
+            last_stt_ms: 0,
+            last_total_ms: 0,
+            last_inject: String::new(),
+            dictations: 0,
+            speak_count: 0,
+        }
+    }
+}
+
+fn lock(core: &Arc<Mutex<Core>>) -> std::sync::MutexGuard<'_, Core> {
+    core.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn run(cfg: Config) {
+    Config::ensure_file();
+    vocab::init_seed(false);
+    let rt = util::runtime_dir();
+    util::ensure_dir(&rt);
+    util::ensure_dir(&util::state_dir());
+    let sock_path = util::socket_path();
+    if UnixStream::connect(&sock_path).is_ok() {
+        eprintln!("voxchat daemon is already running");
+        return;
+    }
+    let _ = fs::remove_file(&sock_path);
+    let listener = match UnixListener::bind(&sock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot bind {}: {}", sock_path.display(), e);
+            return;
+        }
+    };
+    let _ = fs::write(rt.join("voxchat.pid"), format!("{}\n", std::process::id()));
+    util::log(&format!("daemon starting pid={} model={}", std::process::id(), cfg.model.display()));
+
+    let core = Arc::new(Mutex::new(Core::new(cfg)));
+    let (dict_tx, dict_rx) = mpsc::channel::<DictJob>();
+    let (tts_tx, tts_rx) = mpsc::channel::<SpeakJob>();
+
+    // Start whisper-server now so the first dictation is warm.
+    {
+        let c = lock(&core);
+        if c.cfg.use_server {
+            let cfg2 = c.cfg.clone();
+            let core2 = core.clone();
+            thread::spawn(move || {
+                if stt::server_ready(&cfg2) {
+                    util::log("whisper-server already running");
+                    return;
+                }
+                match stt::start_server(&cfg2) {
+                    Ok(child) => {
+                        util::log(&format!("whisper-server started pid={}", child.id()));
+                        lock(&core2).whisper_child = Some(child);
+                        if stt::wait_ready(&cfg2, 20) {
+                            util::log("whisper-server ready");
+                        } else {
+                            util::log("whisper-server did not become ready in 20 s");
+                        }
+                    }
+                    Err(e) => util::log(&format!("whisper-server start failed: {}", e)),
+                }
+            });
+        }
+    }
+
+    // Dictation worker.
+    {
+        let core2 = core.clone();
+        thread::spawn(move || dict_worker(core2, dict_rx));
+    }
+    // Speech worker.
+    {
+        let core2 = core.clone();
+        thread::spawn(move || tts_worker(core2, tts_rx));
+    }
+    // Auto-read watcher.
+    if lock(&core).autoread {
+        start_autoread(&core, &tts_tx);
+    }
+    // Vocabulary learner (periodic, low CPU).
+    {
+        let core2 = core.clone();
+        thread::spawn(move || learn_worker(core2));
+    }
+
+    let mut shutdown = false;
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        if handle_stream(stream, &core, &dict_tx, &tts_tx) {
+            shutdown = true;
+            break;
+        }
+    }
+    if shutdown {
+        util::log("daemon shutting down");
+    }
+    let mut c = lock(&core);
+    stop_autoread_locked(&mut c);
+    if let Some(rec) = c.recording.take() {
+        let _ = rec.stop();
+    }
+    c.slot.kill();
+    if let Some(mut ch) = c.whisper_child.take() {
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+    drop(c);
+    let _ = fs::remove_file(&sock_path);
+    let _ = fs::remove_file(rt.join("voxchat.pid"));
+}
+
+fn handle_stream(
+    stream: UnixStream,
+    core: &Arc<Mutex<Core>>,
+    dict_tx: &Sender<DictJob>,
+    tts_tx: &Sender<SpeakJob>,
+) -> bool {
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return false,
+    });
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+        return false;
+    }
+    let (reply, shutdown) = handle_command(line.trim(), core, dict_tx, tts_tx);
+    let mut w = stream;
+    let _ = w.write_all(reply.as_bytes());
+    let _ = w.write_all(b"\n");
+    let _ = w.flush();
+    shutdown
+}
+
+fn parse_toggle(arg: &str, current: bool) -> bool {
+    match arg {
+        "on" | "true" | "1" | "enable" => true,
+        "off" | "false" | "0" | "disable" => false,
+        _ => !current,
+    }
+}
+
+fn handle_command(
+    line: &str,
+    core: &Arc<Mutex<Core>>,
+    dict_tx: &Sender<DictJob>,
+    tts_tx: &Sender<SpeakJob>,
+) -> (String, bool) {
+    let mut parts = line.splitn(2, ' ');
+    let cmd = parts.next().unwrap_or("");
+    let arg = parts.next().unwrap_or("").trim();
+    match cmd {
+        "ping" => ("pong".into(), false),
+        "ptt" | "talk" => match arg {
+            "down" | "start" | "" => (start_recording(core, dict_tx), false),
+            "up" | "stop" => (finish_recording(core, dict_tx), false),
+            "toggle" => {
+                let recording = lock(core).recording.is_some();
+                if recording {
+                    (finish_recording(core, dict_tx), false)
+                } else {
+                    (start_recording(core, dict_tx), false)
+                }
+            }
+            _ => ("usage: ptt down|up|toggle".into(), false),
+        },
+        "cancel" => {
+            let rec = {
+                let mut c = lock(core);
+                c.rec_id += 1;
+                c.recording.take()
+            };
+            match rec {
+                Some(r) => {
+                    let _ = r.stop();
+                    util::log("recording cancelled");
+                    ("cancelled".into(), false)
+                }
+                None => ("nothing to cancel".into(), false),
+            }
+        }
+        "type" | "inject" => {
+            let cfg = lock(core).cfg.clone();
+            match inject::inject(&cfg, arg) {
+                Ok(mode) => (format!("typed via {}", mode), false),
+                Err(e) => (format!("error: {}", e), false),
+            }
+        }
+        "speak" => (enqueue_speak(core, tts_tx, arg, "manual"), false),
+        "speak-selection" | "read-selection" | "read" => {
+            let text = inject::read_selection();
+            if text.trim().is_empty() {
+                ("no selection".into(), false)
+            } else {
+                (enqueue_speak(core, tts_tx, &text, "selection"), false)
+            }
+        }
+        "speak-clipboard" | "read-clipboard" => {
+            let text = inject::read_clipboard();
+            if text.trim().is_empty() {
+                ("clipboard is empty".into(), false)
+            } else {
+                (enqueue_speak(core, tts_tx, &text, "clipboard"), false)
+            }
+        }
+        "stop" | "stop-speaking" | "hush" => (stop_tts(core), false),
+        "mute" => {
+            let (want, notify_msg) = {
+                let mut c = lock(core);
+                let want = parse_toggle(arg, c.muted);
+                c.muted = want;
+                let notify = c.cfg.notify;
+                let _ = Config::set_key("muted", if want { "true" } else { "false" });
+                (want, (notify, want))
+            };
+            if !want {
+                // nothing to stop when unmuting
+            } else {
+                stop_tts(core);
+            }
+            util::notify(notify_msg.0, if want { "Speech muted" } else { "Speech on" });
+            (format!("muted {}", if want { "on" } else { "off" }), false)
+        }
+        "autoread" => {
+            let (want, was, notify) = {
+                let mut c = lock(core);
+                let want = parse_toggle(arg, c.autoread);
+                let was = c.autoread;
+                c.autoread = want;
+                let notify = c.cfg.notify;
+                let _ = Config::set_key("autoread", if want { "true" } else { "false" });
+                (want, was, notify)
+            };
+            if want && !was {
+                start_autoread(core, tts_tx);
+                util::notify(notify, "Auto-read Freebuff Desktop replies: on");
+            } else if !want && was {
+                stop_autoread_locked(&mut lock(core));
+                util::notify(notify, "Auto-read Freebuff Desktop replies: off");
+            }
+            (format!("autoread {}", if want { "on" } else { "off" }), false)
+        }
+        "reload" => {
+            let mut c = lock(core);
+            c.cfg = Config::load();
+            c.muted = c.cfg.muted;
+            util::log("config reloaded");
+            ("reloaded".into(), false)
+        }
+        "status" => (status_text(core), false),
+        "shutdown" | "quit" => ("bye".into(), true),
+        _ => (format!("unknown command: {}", cmd), false),
+    }
+}
+
+fn start_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
+    let mut c = lock(core);
+    if c.recording.is_some() {
+        return "already recording".into();
+    }
+    let cfg = c.cfg.clone();
+    match audio::start(&cfg) {
+        Ok(rec) => {
+            c.recording = Some(rec);
+            c.rec_id += 1;
+            let id = c.rec_id;
+            let max = cfg.max_record_secs.max(5);
+            drop(c);
+            let core2 = core.clone();
+            let tx2 = dict_tx.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(max));
+                let active = {
+                    let c = lock(&core2);
+                    c.rec_id == id && c.recording.is_some()
+                };
+                if active {
+                    util::log(&format!("max recording length {} s reached", max));
+                    finish_recording(&core2, &tx2);
+                }
+            });
+            "listening".into()
+        }
+        Err(e) => {
+            let notify = c.cfg.notify;
+            drop(c);
+            util::log(&format!("mic error: {}", e));
+            util::notify(notify, &format!("Mic error: {}", e));
+            format!("error: {}", e)
+        }
+    }
+}
+
+fn finish_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
+    let (rec, cfg) = {
+        let mut c = lock(core);
+        (c.recording.take(), c.cfg.clone())
+    };
+    let Some(rec) = rec else {
+        return "not recording".into();
+    };
+    let dur = rec.started.elapsed();
+    let pcm = rec.stop();
+    if dur < Duration::from_millis(250) || pcm.len() < 3200 {
+        util::log(&format!("recording too short ({} ms)", dur.as_millis()));
+        return "too short".into();
+    }
+    let pcm = if cfg.normalize {
+        audio::normalize_pcm(&pcm)
+    } else {
+        pcm
+    };
+    let wav = audio::wav_bytes(&pcm, cfg.rate);
+    let _ = dict_tx.send(DictJob {
+        wav,
+        dur_ms: dur.as_millis() as u64,
+        rate: cfg.rate,
+    });
+    format!("transcribing ({} ms)", dur.as_millis())
+}
+
+fn transcribe(core: &Arc<Mutex<Core>>, cfg: &Config, wav: &[u8]) -> Result<String, String> {
+    if cfg.use_server {
+        if !stt::server_ready(cfg) {
+            let started = {
+                let mut c = lock(core);
+                let dead = match c.whisper_child.as_mut() {
+                    Some(ch) => matches!(ch.try_wait(), Ok(Some(_))),
+                    None => true,
+                };
+                if dead {
+                    c.whisper_child = None;
+                    match stt::start_server(cfg) {
+                        Ok(ch) => {
+                            util::log(&format!("whisper-server restarted pid={}", ch.id()));
+                            c.whisper_child = Some(ch);
+                            true
+                        }
+                        Err(e) => {
+                            util::log(&format!("whisper-server restart failed: {}", e));
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            };
+            let _ = started;
+            stt::wait_ready(cfg, 12);
+        }
+        if stt::server_ready(cfg) {
+            match stt::transcribe_server(cfg, wav) {
+                Ok(t) => return Ok(t),
+                Err(e) => util::log(&format!("whisper-server inference failed: {}", e)),
+            }
+        }
+    }
+    if cfg.model.exists() {
+        stt::transcribe_cli(cfg, wav)
+    } else {
+        Err(format!("whisper model missing at {}", cfg.model.display()))
+    }
+}
+
+fn dict_worker(core: Arc<Mutex<Core>>, rx: Receiver<DictJob>) {
+    while let Ok(job) = rx.recv() {
+        let cfg = lock(&core).cfg.clone();
+        let t0 = Instant::now();
+        let res = transcribe(&core, &cfg, &job.wav);
+        let stt_ms = t0.elapsed().as_millis();
+        match res {
+            Ok(raw) => {
+                let text = util::one_line(&raw);
+                let lower = text.to_lowercase();
+                let junk = text.is_empty()
+                    || lower.contains("blank_audio")
+                    || lower.contains("[silence]")
+                    || lower.contains("(silence)");
+                if junk {
+                    util::log(&format!("no speech detected ({} ms)", stt_ms));
+                    continue;
+                }
+                let t1 = Instant::now();
+                // Snapshot the clipboard and selection so a fix made right
+                // after this dictation can be told apart from old content.
+                let (base_clip, base_prim) = if cfg.learn {
+                    (inject::read_clipboard(), inject::read_selection())
+                } else {
+                    (String::new(), String::new())
+                };
+                match inject::inject(&cfg, &text) {
+                    Ok(mode) => {
+                        let inj_ms = t1.elapsed().as_millis();
+                        if cfg.learn {
+                            let cfg2 = cfg.clone();
+                            let injected = text.clone();
+                            thread::spawn(move || {
+                                observe_correction(&cfg2, &injected, &base_clip, &base_prim);
+                            });
+                        }
+                        let total = t0.elapsed().as_millis();
+                        util::log(&format!(
+                            "dictated {} chars in {} ms (stt {} ms, inject {} ms/{})",
+                            text.chars().count(),
+                            total,
+                            stt_ms,
+                            inj_ms,
+                            mode
+                        ));
+                        let mut c = lock(&core);
+                        c.last_text = text;
+                        c.last_stt_ms = stt_ms;
+                        c.last_total_ms = total;
+                        c.last_inject = mode.to_string();
+                        c.dictations += 1;
+                    }
+                    Err(e) => {
+                        util::log(&format!("inject failed: {}", e));
+                        util::notify(cfg.notify, &format!("Could not type text: {}", e));
+                    }
+                }
+            }
+            Err(e) => {
+                util::log(&format!("transcription failed: {}", e));
+                util::notify(cfg.notify, &format!("Transcription failed: {}", e));
+            }
+        }
+    }
+}
+
+/// Watch the clipboard and primary selection for a few seconds after a
+/// dictation. If Nick selects or copies a fixed word or sentence, any word
+/// that was not in the injected text is added to the vocabulary.
+fn observe_correction(cfg: &Config, injected: &str, base_clip: &str, base_prim: &str) {
+    let mut collected: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let base_clip = base_clip.trim().to_string();
+    let base_prim = base_prim.trim().to_string();
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(1000));
+        let clip = inject::read_clipboard();
+        let prim = inject::read_selection();
+        for obs in [&clip, &prim] {
+            let t = obs.trim();
+            if t.is_empty() || t.len() > 2000 {
+                continue;
+            }
+            if t == injected.trim() || t == base_clip || t == base_prim {
+                continue;
+            }
+            if seen.insert(t.to_string()) {
+                collected.push(t.to_string());
+            }
+        }
+        if !seen.is_empty() {
+            break;
+        }
+    }
+    if collected.is_empty() {
+        return;
+    }
+    let added = vocab::learn_from_correction(injected, &collected);
+    if !added.is_empty() {
+        util::log(&format!("learned from correction: {}", added.join(", ")));
+        util::notify(cfg.notify, &format!("Vocab: learned {}", added.join(", ")));
+    }
+}
+
+/// Periodic vocabulary learner: reads the text Nick typed in Freebuff Desktop
+/// (local IndexedDB logs, via the Node helper) every `learn_interval` seconds.
+fn learn_worker(core: Arc<Mutex<Core>>) {
+    thread::sleep(Duration::from_secs(5));
+    loop {
+        let cfg = lock(&core).cfg.clone();
+        if cfg.learn {
+            match vocab::learn_from_freebuff(&cfg) {
+                Ok(added) if !added.is_empty() => {
+                    util::log(&format!("vocab learned from Freebuff text: {}", added.join(", ")));
+                }
+                Ok(_) => {}
+                Err(e) => util::log(&format!("vocab learn pass failed: {}", e)),
+            }
+        }
+        let wait = cfg.learn_interval.clamp(60, 3600);
+        thread::sleep(Duration::from_secs(wait));
+    }
+}
+
+fn tts_worker(core: Arc<Mutex<Core>>, rx: Receiver<SpeakJob>) {
+    while let Ok(job) = rx.recv() {
+        let (cfg, muted, gen_now, slot) = {
+            let c = lock(&core);
+            (c.cfg.clone(), c.muted, c.tts_gen, c.slot.clone())
+        };
+        if muted || job.gen != gen_now {
+            continue;
+        }
+        let clean = tts::clean_for_speech(&job.text);
+        if clean.trim().is_empty() {
+            continue;
+        }
+        let chunks = tts::chunks(&clean);
+        util::log(&format!(
+            "speak [{}] {} chars in {} chunks",
+            job.source,
+            clean.chars().count(),
+            chunks.len()
+        ));
+        for chunk in chunks {
+            {
+                let c = lock(&core);
+                if c.muted || c.tts_gen != job.gen {
+                    break;
+                }
+            }
+            let wav = {
+                let mut c = lock(&core);
+                c.tts_counter += 1;
+                tts::temp_wav(c.tts_counter)
+            };
+            if let Err(e) = tts::synth(&cfg, &chunk, &wav, &slot) {
+                let cancelled = {
+                    let c = lock(&core);
+                    c.tts_gen != job.gen || c.muted
+                };
+                if !cancelled {
+                    util::log(&format!("tts synth failed: {}", e));
+                }
+                tts::remove_quiet(&wav);
+                break;
+            }
+            {
+                let c = lock(&core);
+                if c.muted || c.tts_gen != job.gen {
+                    drop(c);
+                    tts::remove_quiet(&wav);
+                    break;
+                }
+            }
+            if let Err(e) = tts::play(&cfg, &wav, &slot) {
+                util::log(&format!("tts play failed: {}", e));
+            }
+            tts::remove_quiet(&wav);
+        }
+        slot.clear();
+    }
+}
+
+fn enqueue_speak(core: &Arc<Mutex<Core>>, tx: &Sender<SpeakJob>, text: &str, source: &'static str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return "nothing to say".into();
+    }
+    let mut c = lock(core);
+    if c.muted {
+        return "muted".into();
+    }
+    c.tts_gen += 1;
+    let gen = c.tts_gen;
+    c.slot.kill();
+    c.speak_count += 1;
+    let n = text.chars().count();
+    let _ = tx.send(SpeakJob {
+        text: text.to_string(),
+        source,
+        gen,
+    });
+    format!("speaking {} chars", n)
+}
+
+fn stop_tts(core: &Arc<Mutex<Core>>) -> String {
+    let mut c = lock(core);
+    c.tts_gen += 1;
+    c.slot.kill();
+    "stopped".into()
+}
+
+fn stop_autoread_locked(c: &mut Core) {
+    c.fb_gen += 1;
+    if let Some(mut ch) = c.fb_child.take() {
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+}
+
+fn start_autoread(core: &Arc<Mutex<Core>>, tts_tx: &Sender<SpeakJob>) {
+    let (watcher, old) = {
+        let mut c = lock(core);
+        c.fb_gen += 1;
+        let old = c.fb_child.take();
+        (c.cfg.watcher.clone(), old)
+    };
+    if let Some(mut ch) = old {
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+    let notify = lock(core).cfg.notify;
+    if !watcher.exists() {
+        util::log(&format!("freebuff watcher missing at {}", watcher.display()));
+        util::notify(notify, "Auto-read unavailable: watcher file missing");
+        return;
+    }
+    let Some(node) = util::which("node") else {
+        util::log("node not found: auto-read needs Node.js");
+        util::notify(notify, "Auto-read unavailable: install nodejs");
+        return;
+    };
+    let spawned = Command::new(node)
+        .arg(&watcher)
+        .arg("--watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            util::log(&format!("freebuff watcher failed: {}", e));
+            util::notify(notify, "Auto-read watcher failed to start");
+            return;
+        }
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let gen = {
+        let mut c = lock(core);
+        c.fb_gen += 1;
+        c.fb_child = Some(child);
+        c.fb_gen
+    };
+    util::log(&format!("freebuff auto-read watcher started gen={}", gen));
+    if let Some(out) = stdout {
+        let core2 = core.clone();
+        let tx = tts_tx.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some(rest) = line.strip_prefix("FBREAD ") {
+                    let mut it = rest.splitn(2, ' ');
+                    let fin = it.next().unwrap_or("");
+                    let b64 = it.next().unwrap_or("");
+                    if let Some(bytes) = util::base64_decode(b64) {
+                        let text = String::from_utf8_lossy(&bytes).to_string();
+                        let active = {
+                            let c = lock(&core2);
+                            c.autoread && c.fb_gen == gen
+                        };
+                        if active && !text.trim().is_empty() {
+                            let r = enqueue_speak(&core2, &tx, &text, "freebuff");
+                            util::log(&format!("freebuff reply {}: {}", fin, r));
+                        }
+                    }
+                } else if !line.trim().is_empty() {
+                    util::log(&format!("fbwatch: {}", line));
+                }
+            }
+            util::log("freebuff watcher stdout closed");
+        });
+    }
+    if let Some(err) = stderr {
+        thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    util::log(&format!("fbwatch-err: {}", line));
+                }
+            }
+        });
+    }
+}
+
+fn status_text(core: &Arc<Mutex<Core>>) -> String {
+    let c = lock(core);
+    let mut s = String::new();
+    s.push_str("voxchat daemon: running\n");
+    s.push_str(&format!("uptime: {} s\n", c.started.elapsed().as_secs()));
+    s.push_str(&format!("recording: {}\n", if c.recording.is_some() { "yes" } else { "no" }));
+    s.push_str(&format!("muted: {}\n", if c.muted { "yes" } else { "no" }));
+    s.push_str(&format!("autoread: {}\n", if c.autoread { "yes" } else { "no" }));
+    s.push_str(&format!("whisper-server: {}\n", if stt::server_ready(&c.cfg) { "ready" } else { "not ready" }));
+    s.push_str(&format!("model: {} ({})\n", c.cfg.model.display(), if c.cfg.model.exists() { "ok" } else { "missing" }));
+    s.push_str(&format!("voice: {} ({})\n", c.cfg.voice.display(), if c.cfg.voice.exists() { "ok" } else { "missing" }));
+    s.push_str(&format!("inject_mode: {}\n", c.cfg.inject_mode));
+    let (vocab_words, vocab_learned) = vocab::prompt_stats(&c.cfg);
+    s.push_str(&format!(
+        "vocab: {} hint words ({} learned), learning: {}\n",
+        vocab_words,
+        vocab_learned,
+        if c.cfg.learn { "on" } else { "off" }
+    ));
+    s.push_str(&format!("dictations: {}\n", c.dictations));
+    if !c.last_text.is_empty() {
+        let short: String = c.last_text.chars().take(80).collect();
+        s.push_str(&format!(
+            "last: \"{}\" ({} ms total, {} ms stt, {})\n",
+            short, c.last_total_ms, c.last_stt_ms, c.last_inject
+        ));
+    }
+    s.push_str(&format!("speak jobs: {}\n", c.speak_count));
+    s.trim_end().to_string()
+}

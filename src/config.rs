@@ -1,0 +1,223 @@
+use crate::util;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub model: PathBuf,
+    pub voice: PathBuf,
+    pub bin_dir: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub threads: u32,
+    pub language: String,
+    pub source: String,
+    pub rate: u32,
+    pub inject_mode: String,
+    pub paste_fallback: bool,
+    pub normalize: bool,
+    pub autoread: bool,
+    pub muted: bool,
+    pub notify: bool,
+    pub length_scale: f32,
+    pub max_record_secs: u64,
+    pub use_server: bool,
+    pub vad: bool,
+    pub vad_model: PathBuf,
+    pub watcher: PathBuf,
+    pub vocab: bool,
+    pub vocab_max_words: usize,
+    pub learn: bool,
+    pub learn_interval: u64,
+}
+
+pub const DEFAULTS: &str = "\
+# VoxChat settings (key=value). Run `voxchat config set KEY VALUE` or edit by hand.
+# Speech-to-text model file in ~/.local/share/voxchat/models (or a full path).
+model=ggml-small.en-q5_1.bin
+# Text-to-speech voice in ~/.local/share/voxchat/voices (or a full path).
+voice=en_US-lessac-high
+# Recording source. Empty = default PipeWire/Pulse microphone.
+source=
+# Capture rate. whisper.cpp wants 16000.
+rate=16000
+# Language for whisper (en, auto, de, ...).
+language=en
+# How text reaches the focused app: type (wtype) or paste (clipboard + Ctrl+V).
+inject_mode=type
+# If typing fails, fall back to clipboard paste.
+paste_fallback=true
+# Normalize microphone level before transcription.
+normalize=true
+# Read new Freebuff Desktop replies aloud when true.
+autoread=false
+muted=false
+# Desktop notifications for errors and toggles.
+notify=true
+# Voice speed: 1.0 normal, 0.9 faster, 1.15 slower.
+length_scale=1.0
+# Longest single dictation (seconds).
+max_record_secs=120
+# Keep whisper-server loaded for fastest replies.
+use_server=true
+# Voice activity detection: drops silence/noise so it never becomes text.
+vad=true
+vad_model=ggml-silero-v5.1.2.bin
+whisper_host=127.0.0.1
+whisper_port=8178
+whisper_threads=6
+# Personal vocabulary hint (initial prompt) for whisper: your names and terms.
+vocab=true
+# Cap on hint words. Keep short (120 or less) so whisper stays fast.
+vocab_max_words=120
+# Learn new words: from Freebuff Desktop text and from post-dictation fixes.
+learn=true
+# Seconds between Freebuff learning passes.
+learn_interval=300
+";
+
+impl Default for Config {
+    fn default() -> Self {
+        let data = util::data_dir();
+        let values = parse_text(DEFAULTS);
+        let get = |k: &str| values.get(k).cloned().unwrap_or_default();
+        let bin_dir = data.join("bin");
+        Config {
+            model: resolve(&data.join("models"), &get("model")),
+            voice: resolve_voice(&data.join("voices"), &get("voice")),
+            bin_dir,
+            host: get("whisper_host"),
+            port: get("whisper_port").parse().unwrap_or(8178),
+            threads: get("whisper_threads").parse().unwrap_or(6),
+            language: get("language"),
+            source: get("source"),
+            rate: get("rate").parse().unwrap_or(16000),
+            inject_mode: get("inject_mode"),
+            paste_fallback: get("paste_fallback") != "false",
+            normalize: get("normalize") != "false",
+            autoread: get("autoread") == "true",
+            muted: get("muted") == "true",
+            notify: get("notify") != "false",
+            length_scale: get("length_scale").parse().unwrap_or(1.0),
+            max_record_secs: get("max_record_secs").parse().unwrap_or(120),
+            use_server: get("use_server") != "false",
+            vad: get("vad") != "false",
+            vad_model: resolve(&data.join("models"), &get("vad_model")),
+            watcher: data.join("freebuff-replies.cjs"),
+            vocab: get("vocab") != "false",
+            vocab_max_words: get("vocab_max_words").parse().unwrap_or(120),
+            learn: get("learn") != "false",
+            learn_interval: get("learn_interval").parse().unwrap_or(300),
+        }
+    }
+}
+
+fn resolve(dir: &std::path::Path, v: &str) -> PathBuf {
+    if v.is_empty() {
+        return PathBuf::new();
+    }
+    let p = util::expand_tilde(v);
+    if p.is_absolute() {
+        p
+    } else {
+        dir.join(v)
+    }
+}
+
+fn resolve_voice(dir: &std::path::Path, v: &str) -> PathBuf {
+    let p = resolve(dir, v);
+    if p.extension().map(|e| e == "onnx").unwrap_or(false) {
+        p
+    } else {
+        p.with_extension("onnx")
+    }
+}
+
+pub fn parse_text(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim().trim_matches('"');
+            map.insert(k.trim().to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+impl Config {
+    pub fn load() -> Config {
+        let mut cfg = Config::default();
+        let path = util::config_path();
+        let Ok(text) = fs::read_to_string(&path) else {
+            return cfg;
+        };
+        let map = parse_text(&text);
+        let data = util::data_dir();
+        let get = |k: &str| map.get(k).cloned();
+        if let Some(v) = get("model") { cfg.model = resolve(&data.join("models"), &v); }
+        if let Some(v) = get("voice") { cfg.voice = resolve_voice(&data.join("voices"), &v); }
+        if let Some(v) = get("source") { cfg.source = v; }
+        if let Some(v) = get("rate") { cfg.rate = v.parse().unwrap_or(cfg.rate); }
+        if let Some(v) = get("language") { cfg.language = v; }
+        if let Some(v) = get("inject_mode") { cfg.inject_mode = v; }
+        if let Some(v) = get("paste_fallback") { cfg.paste_fallback = v != "false"; }
+        if let Some(v) = get("normalize") { cfg.normalize = v != "false"; }
+        if let Some(v) = get("autoread") { cfg.autoread = v == "true"; }
+        if let Some(v) = get("muted") { cfg.muted = v == "true"; }
+        if let Some(v) = get("notify") { cfg.notify = v != "false"; }
+        if let Some(v) = get("length_scale") { cfg.length_scale = v.parse().unwrap_or(cfg.length_scale); }
+        if let Some(v) = get("max_record_secs") { cfg.max_record_secs = v.parse().unwrap_or(cfg.max_record_secs); }
+        if let Some(v) = get("use_server") { cfg.use_server = v != "false"; }
+        if let Some(v) = get("vad") { cfg.vad = v != "false"; }
+        if let Some(v) = get("vad_model") { cfg.vad_model = resolve(&data.join("models"), &v); }
+        if let Some(v) = get("whisper_host") { cfg.host = v; }
+        if let Some(v) = get("whisper_port") { cfg.port = v.parse().unwrap_or(cfg.port); }
+        if let Some(v) = get("whisper_threads") { cfg.threads = v.parse().unwrap_or(cfg.threads); }
+        if let Some(v) = get("vocab") { cfg.vocab = v != "false"; }
+        if let Some(v) = get("vocab_max_words") { cfg.vocab_max_words = v.parse().unwrap_or(cfg.vocab_max_words); }
+        if let Some(v) = get("learn") { cfg.learn = v != "false"; }
+        if let Some(v) = get("learn_interval") { cfg.learn_interval = v.parse().unwrap_or(cfg.learn_interval); }
+        cfg
+    }
+
+    /// Write the default config file if it does not exist yet.
+    pub fn ensure_file() {
+        let path = util::config_path();
+        if !path.exists() {
+            util::ensure_dir(&util::config_dir());
+            let _ = fs::write(&path, DEFAULTS);
+        }
+    }
+
+    /// Change one key in the config file, appending it when missing.
+    pub fn set_key(key: &str, value: &str) -> Result<(), String> {
+        Config::ensure_file();
+        let path = util::config_path();
+        let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let mut out = String::new();
+        let mut found = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if !t.starts_with('#') {
+                if let Some((k, _)) = t.split_once('=') {
+                    if k.trim() == key {
+                        out.push_str(&format!("{}={}\n", key, value));
+                        found = true;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        if !found {
+            out.push_str(&format!("{}={}\n", key, value));
+        }
+        fs::write(&path, out).map_err(|e| e.to_string())
+    }
+}

@@ -1,0 +1,12 @@
+# Build output
+/target/
+
+# Local whisper.cpp / Vulkan headers build (fetched by scripts/build-whisper.sh)
+/vendor/
+
+# Model downloads and temp files
+*.part
+*.onnx
+*.bin
+*.wav
+*.log
