@@ -14,6 +14,11 @@ Protocol on stdout (one line each):
   UTTERANCE <base64 of s16le mono 16 kHz PCM>
   TIMEOUT
 
+After UTTERANCE the worker waits up to 1 s for a stdin line "CONTINUE".
+VoxChat sends it when the utterance was only the wake phrase (for example
+"Pineapple.") so the worker keeps listening for the sentence without a second
+wake word.
+
 Mic input: parec (PipeWire/Pulse compatibility), raw s16le 16 kHz mono from the
 default source or --source name. --wav FILE feeds a 16 kHz mono s16 WAV instead
 (tests). Wake phrases: pass --wake-words "pineapple,buffy" (or repeat
@@ -22,10 +27,12 @@ default source or --source name. --wav FILE feeds a 16 kHz mono s16 WAV instead
 import argparse
 import base64
 import os
+import queue
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
 
@@ -36,6 +43,15 @@ CHUNK_SAMPLES = 1600  # 100 ms
 VAD_WINDOW = 512
 
 _proc = None
+_stdin_q = queue.Queue()
+
+
+def _stdin_reader():
+    try:
+        for line in sys.stdin:
+            _stdin_q.put(line.strip())
+    except Exception:
+        pass
 
 
 def emit(line):
@@ -215,6 +231,7 @@ def main():
 
     signal.signal(signal.SIGTERM, cleanup)
     signal.signal(signal.SIGINT, cleanup)
+    threading.Thread(target=_stdin_reader, daemon=True).start()
 
     phrases = []
     for raw in [args.wake_words, *args.wake_word]:
@@ -321,6 +338,33 @@ def main():
                     pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
                     emit("UTTERANCE " + base64.b64encode(pcm.tobytes()).decode("ascii"))
                     vad.reset()
+                    # Wait briefly for VoxChat: if the text was only the wake
+                    # phrase, it sends CONTINUE and we keep listening for the
+                    # sentence without needing the wake word again.
+                    cont = False
+                    while not _stdin_q.empty():
+                        try:
+                            _stdin_q.get_nowait()
+                        except queue.Empty:
+                            break
+                    deadline = time.time() + 1.0
+                    while True:
+                        left = deadline - time.time()
+                        if left <= 0:
+                            break
+                        try:
+                            cmd = _stdin_q.get(timeout=left)
+                        except queue.Empty:
+                            break
+                        if cmd.upper() == "CONTINUE":
+                            cont = True
+                            break
+                    if cont:
+                        speech_started = False
+                        listen_t0 = time.time()
+                        listen_last_speech = listen_t0
+                        state = "listening"
+                        break
                     kws.reset_stream(stream)
                     state = "waiting"
                     speech_started = False

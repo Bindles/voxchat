@@ -37,6 +37,7 @@ USAGE
   voxchat autoread [on|off|toggle]  Read new Freebuff Desktop replies
   voxchat game [on|off|toggle]    Game mode (Caps Lock PTT off)
   voxchat wake [on|off|toggle|status]  Wake-word mode (phrases in config wake_words)
+  voxchat autosend [on|off|toggle]  Press Enter after dictation (config auto_send)
   voxchat widget                  Open the small VoxChat widget (auto-read/game)
   voxchat vocab [show]            Show the whisper vocabulary hint and learned words
   voxchat vocab add WORD...       Add words to ~/.config/voxchat/vocab.txt
@@ -204,6 +205,11 @@ fn doctor() -> i32 {
         "wake mode",
         if cfg.wake { "on" } else { "off" },
         config::wake_phrases(&cfg).join(", ")
+    );
+    println!(
+        "INFO {:<22} {}",
+        "auto_send",
+        if cfg.auto_send { "on (press Enter after text)" } else { "off (type text only)" }
     );
     let piper = tts::piper_bin(&cfg);
     if cfg.is_kokoro() {
@@ -605,6 +611,7 @@ fn main() {
                 "mute" => format!("mute {}", rest).trim().to_string(),
                 "game" => format!("game {}", rest).trim().to_string(),
                 "wake" => format!("wake {}", rest).trim().to_string(),
+                "autosend" => format!("autosend {}", rest).trim().to_string(),
                 "autoread" => format!("autoread {}", rest).trim().to_string(),
                 "shutdown" | "quit" => "shutdown".into(),
                 "reload" => "reload".into(),

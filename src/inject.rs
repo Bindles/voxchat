@@ -38,6 +38,14 @@ fn run_stdin(bin: &str, args: &[&str], input: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Press the Enter/Return key in the focused window (auto-send after dictation).
+pub fn press_enter() -> Result<(), String> {
+    if util::which("wtype").is_none() {
+        return Err("wtype is not installed".into());
+    }
+    run_stdin("wtype", &["-k", "Return"], b"")
+}
+
 /// Type text into the focused window with wtype (virtual keyboard).
 pub fn type_text(text: &str) -> Result<(), String> {
     if util::which("wtype").is_none() {

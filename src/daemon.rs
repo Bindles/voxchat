@@ -4,7 +4,7 @@ use crate::{audio, inject, stt, tts, vocab, wake};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -38,6 +38,7 @@ struct Core {
     wake_state: String,
     wake_gen: u64,
     wake_child: Option<Child>,
+    wake_stdin: Option<ChildStdin>,
     tts_gen: u64,
     tts_counter: u64,
     slot: audio::PlayerSlot,
@@ -73,6 +74,7 @@ impl Core {
             wake_state: "off".into(),
             wake_gen: 0,
             wake_child: None,
+            wake_stdin: None,
             tts_gen: 0,
             tts_counter: 0,
             slot: audio::PlayerSlot::default(),
@@ -204,6 +206,7 @@ pub fn run(cfg: Config) {
     let mut c = lock(&core);
     stop_autoread_locked(&mut c);
     c.wake_gen += 1;
+    c.wake_stdin = None;
     if let Some(mut ch) = c.wake_child.take() {
         let _ = ch.kill();
         let _ = ch.wait();
@@ -267,13 +270,15 @@ fn handle_command(
             let yn = |b: bool| if b { "on" } else { "off" };
             (
                 format!(
-                    "daemon=on autoread={} speaking={} game={} muted={} wake={} wake_state={}",
+                    "daemon=on autoread={} speaking={} game={} muted={} wake={} wake_state={} auto_send={} wake_phrases={}",
                     yn(c.autoread),
                     yn(c.speaking),
                     yn(c.game_mode),
                     yn(c.muted),
                     yn(c.wake),
-                    c.wake_state
+                    c.wake_state,
+                    yn(c.cfg.auto_send),
+                    config::wake_phrases(&c.cfg).join(",")
                 ),
                 false,
             )
@@ -284,6 +289,18 @@ fn handle_command(
             (set_game_mode(core, want), false)
         }
         "wake" => wake_command(core, arg),
+        "autosend" => {
+            let (want, notify) = {
+                let mut c = lock(core);
+                let want = parse_toggle(arg.trim(), c.cfg.auto_send);
+                c.cfg.auto_send = want;
+                let _ = Config::set_key("auto_send", if want { "true" } else { "false" });
+                (want, c.cfg.notify)
+            };
+            util::log(&format!("auto_send {}", if want { "on" } else { "off" }));
+            util::notify(notify, if want { "Auto-send after dictation: on" } else { "Auto-send after dictation: off" });
+            (format!("auto_send {}", if want { "on" } else { "off" }), false)
+        }
         "ptt" | "talk" => match arg {
             "down" | "start" | "" => (ptt_down(core, dict_tx), false),
             "up" | "stop" => (ptt_up(core, dict_tx), false),
@@ -556,7 +573,36 @@ fn wake_status_text(core: &Arc<Mutex<Core>>) -> String {
         return "wake: off".into();
     }
     let phrases = config::wake_phrases(&c.cfg).join(", ");
-    format!("wake: on ({}, phrases: {})", c.wake_state, phrases)
+    let worker = if c.wake_child.is_some() { "worker running" } else { "worker NOT running" };
+    let src = if c.cfg.source.is_empty() { "default mic" } else { c.cfg.source.as_str() };
+    format!("wake: on ({}, phrases: {}; {}; mic: {})", c.wake_state, phrases, worker, src)
+}
+
+fn wake_auto_send(cfg: &Config, context: &str) -> bool {
+    if !cfg.auto_send {
+        return false;
+    }
+    match inject::press_enter() {
+        Ok(()) => {
+            util::log(&format!("auto_send: pressed Enter ({})", context));
+            true
+        }
+        Err(e) => {
+            util::log(&format!("auto_send failed: {}", e));
+            util::notify(cfg.notify, &format!("Auto-send failed: {}", e));
+            false
+        }
+    }
+}
+
+fn send_wake_continue(core: &Arc<Mutex<Core>>) -> bool {
+    let mut c = lock(core);
+    if let Some(stdin) = c.wake_stdin.as_mut() {
+        if stdin.write_all(b"CONTINUE\n").and_then(|_| stdin.flush()).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 fn wake_command(core: &Arc<Mutex<Core>>, arg: &str) -> (String, bool) {
@@ -647,7 +693,7 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
         .args(["--vad-model", &vad.to_string_lossy()])
         .args(["--wake-words", &phrases_arg])
         .args(["--silence-ms", &silence])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if !cfg.source.is_empty() {
@@ -664,9 +710,11 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let stdin = child.stdin.take();
     {
         let mut c = lock(core);
         c.wake_child = Some(child);
+        c.wake_stdin = stdin;
         c.wake_state = "waiting".into();
     }
     util::log(&format!(
@@ -703,15 +751,20 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
                     util::log("wake: no speech after wake word");
                     lock(&core2).wake_state = "waiting".into();
                 } else if let Some(b64) = line.strip_prefix("UTTERANCE ") {
+                    let mut keep_listening = false;
                     if let Some(pcm) = util::base64_decode(b64) {
-                        handle_wake_utterance(&core2, &cfg2, &pcm, gen);
+                        keep_listening = handle_wake_utterance(&core2, &cfg2, &pcm, gen);
                     }
                     let active2 = {
                         let c = lock(&core2);
                         c.wake && c.wake_gen == gen
                     };
                     if active2 {
-                        lock(&core2).wake_state = "waiting".into();
+                        lock(&core2).wake_state = if keep_listening {
+                            "listening".into()
+                        } else {
+                            "waiting".into()
+                        };
                     }
                 } else if line.starts_with("ERROR") {
                     util::log(&format!("wake worker error: {}", line));
@@ -738,55 +791,73 @@ fn stop_wake(core: &Arc<Mutex<Core>>) {
     let mut c = lock(core);
     c.wake_gen += 1;
     c.wake_state = "off".into();
+    c.wake_stdin = None;
     if let Some(mut ch) = c.wake_child.take() {
         let _ = ch.kill();
         let _ = ch.wait();
     }
 }
 
-fn handle_wake_utterance(core: &Arc<Mutex<Core>>, cfg: &Config, pcm: &[u8], gen: u64) {
+/// Returns true when the worker should stay in listening mode (the utterance
+/// was only the wake phrase or silence, so VoxChat asks it for the sentence).
+fn handle_wake_utterance(core: &Arc<Mutex<Core>>, cfg: &Config, pcm: &[u8], gen: u64) -> bool {
     let t0 = Instant::now();
     let wav = audio::wav_bytes(pcm, 16000);
     let raw = match transcribe(core, cfg, &wav) {
         Ok(t) => t,
         Err(e) => {
             util::log(&format!("wake transcription failed: {}", e));
-            return;
+            return false;
         }
     };
     let text = util::one_line(&raw);
     let lower = text.to_lowercase();
-    if text.is_empty()
-        || lower.contains("blank_audio")
-        || lower.contains("[silence]")
-        || lower.contains("(silence)")
-    {
-        util::log("wake: no speech in utterance");
-        return;
-    }
-    let cleaned = strip_wake_word(&config::wake_phrases(cfg), &text);
-    if cleaned.trim().is_empty() {
-        util::log(&format!("wake: only wake word heard (\"{}\")", text));
-        return;
-    }
     let active = {
         let c = lock(core);
         c.wake && c.wake_gen == gen
     };
     if !active {
-        return;
+        return false;
+    }
+    if text.is_empty()
+        || lower.contains("blank_audio")
+        || lower.contains("[silence]")
+        || lower.contains("(silence)")
+    {
+        let cont = send_wake_continue(core);
+        util::log(&format!(
+            "wake: no speech in utterance, {}",
+            if cont { "still listening for the sentence" } else { "back to waiting" }
+        ));
+        return cont;
+    }
+    let cleaned = strip_wake_word(&config::wake_phrases(cfg), &text);
+    if cleaned.trim().is_empty() {
+        let cont = send_wake_continue(core);
+        util::log(&format!(
+            "wake: only wake phrase heard (\"{}\"), {}",
+            text,
+            if cont {
+                "still listening for the sentence"
+            } else {
+                "back to waiting"
+            }
+        ));
+        return cont;
     }
     let stt_ms = t0.elapsed().as_millis();
     match inject::inject(cfg, &cleaned) {
         Ok(mode) => {
+            let sent = wake_auto_send(cfg, "wake");
             let total = t0.elapsed().as_millis();
             util::log(&format!(
-                "wake dictated {} chars in {} ms (stt {} ms, inject {}/{})",
+                "wake dictated {} chars in {} ms (stt {} ms, inject {}/{}{})",
                 cleaned.chars().count(),
                 total,
                 stt_ms,
                 total - stt_ms,
-                mode
+                mode,
+                if sent { ", auto_send Enter" } else { "" }
             ));
             let mut c = lock(core);
             c.last_text = cleaned;
@@ -800,6 +871,7 @@ fn handle_wake_utterance(core: &Arc<Mutex<Core>>, cfg: &Config, pcm: &[u8], gen:
             util::notify(cfg.notify, &format!("Could not type text: {}", e));
         }
     }
+    false
 }
 
 fn start_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
@@ -940,6 +1012,7 @@ fn dict_worker(core: Arc<Mutex<Core>>, rx: Receiver<DictJob>) {
                 match inject::inject(&cfg, &text) {
                     Ok(mode) => {
                         let inj_ms = t1.elapsed().as_millis();
+                        let sent = wake_auto_send(&cfg, "dictation");
                         if cfg.learn {
                             let cfg2 = cfg.clone();
                             let injected = text.clone();
@@ -949,12 +1022,13 @@ fn dict_worker(core: Arc<Mutex<Core>>, rx: Receiver<DictJob>) {
                         }
                         let total = t0.elapsed().as_millis();
                         util::log(&format!(
-                            "dictated {} chars in {} ms (stt {} ms, inject {} ms/{})",
+                            "dictated {} chars in {} ms (stt {} ms, inject {} ms/{}{})",
                             text.chars().count(),
                             total,
                             stt_ms,
                             inj_ms,
-                            mode
+                            mode,
+                            if sent { ", auto_send Enter" } else { "" }
                         ));
                         let mut c = lock(&core);
                         c.last_text = text;
@@ -1245,6 +1319,14 @@ fn status_text(core: &Arc<Mutex<Core>>) -> String {
         "wake_words: {}\n",
         config::wake_phrases(&c.cfg).join(", ")
     ));
+    s.push_str(&format!(
+        "wake_worker: {}\n",
+        if c.wake_child.is_some() { "running" } else { "not running" }
+    ));
+    s.push_str(&format!(
+        "wake_source: {}\n",
+        if c.cfg.source.is_empty() { "default mic" } else { c.cfg.source.as_str() }
+    ));
     s.push_str(&format!("whisper-server: {}\n", if stt::server_ready(&c.cfg) { "ready" } else { "not ready" }));
     s.push_str(&format!("model: {} ({})\n", c.cfg.model.display(), if c.cfg.model.exists() { "ok" } else { "missing" }));
     s.push_str(&format!("engine: {}\n", c.cfg.engine));
@@ -1260,6 +1342,7 @@ fn status_text(core: &Arc<Mutex<Core>>) -> String {
         if voice_ok { "ok" } else { "missing" }
     ));
     s.push_str(&format!("inject_mode: {}\n", c.cfg.inject_mode));
+    s.push_str(&format!("auto_send: {}\n", if c.cfg.auto_send { "on" } else { "off" }));
     let (vocab_words, vocab_learned) = vocab::prompt_stats(&c.cfg);
     s.push_str(&format!(
         "vocab: {} hint words ({} learned), learning: {}\n",

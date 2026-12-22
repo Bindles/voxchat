@@ -57,9 +57,9 @@ The daemon starts with Hyprland (`o.launch_on_start("voxchat daemon")` in
 
 Logs: `~/.local/state/voxchat/voxchat.log` and `whisper-server.log`.
 
-## VoxChat widget (auto-read + game mode + wake mode)
+## VoxChat widget (auto-read + auto-send + game mode + wake mode)
 
-`voxchat widget` opens a small dark floating panel (about 252 x 240, pinned
+`voxchat widget` opens a small dark floating panel (about 276 x 304, pinned
 above other windows on Hyprland via a window rule). It starts in under a
 second and stays light: it polls the daemon 4 times a second and repaints only
 when needed. The desktop entry is **VoxChat Widget** in your app launcher, and
@@ -68,11 +68,15 @@ it also starts with Hyprland (`o.launch_on_start("voxchat widget")`).
 What it shows:
 
 - Header: `VoxChat` and a status dot with `idle` (green), `speaking` (amber),
-  `muted` (grey) or `daemon off` (grey).
+  `listening` (amber, wake mode listening for the sentence), `muted` (grey)
+  or `daemon off` (grey).
 - A big **Auto-read: ON / OFF** button. One click toggles auto-read.
+- A big **Auto-send: ON (Enter) / OFF** button. One click toggles auto-send
+  (press Enter after dictation).
 - A big **Game mode: OFF / ON (PTT off)** button. One click toggles game mode.
-- A big **Wake mode: OFF / ON** button. One click toggles wake mode. While it
-  is on, a line below shows the state: `Wake: waiting for wake word` or
+- A big **Wake mode: OFF / ON** button. One click toggles wake mode (same
+  daemon command as `SUPER + ALT + Z`). While it is on, a line below shows the
+  state even in game mode: `Wake: waiting for wake word` or
   `Wake: listening... speak now`.
 - Hints: `Hold Caps Lock to talk. Double-tap Caps Lock for game mode.` or,
   in game mode, `Caps Lock PTT is off. Double-tap Caps Lock or click here to
@@ -139,10 +143,17 @@ Wake mode adds a hands-free trigger:
    `min_silence_duration` from `wake_silence_ms`). It keeps about 1.5 s of
    pre-roll from before the hit so the start of the sentence is not clipped.
 3. After about 1 s of silence (default 1000 ms), the worker sends the utterance
-   to VoxChat. The daemon runs the usual whisper.cpp Vulkan transcription,
-   removes the leading wake phrase (for example "Pineapple," or "Buffy,"), types the rest into
-   the focused window, logs `wake dictated ...`, and the worker goes back to
-   waiting. Only then is the GPU whisper model used.
+   to VoxChat. The daemon runs the usual whisper.cpp Vulkan transcription and
+   removes the leading wake phrase (for example "Pineapple," or "Buffy,").
+   If a sentence follows ("Pineapple, what time is it?"), the daemon types the
+   rest into the focused window, logs `wake dictated ...`, and the worker goes
+   back to waiting. Only then is the GPU whisper model used.
+4. If you pause after just the wake phrase ("Pineapple."), VoxChat does not
+   drop the turn: it logs `wake: only wake phrase heard (...), still listening
+   for the sentence`, keeps the widget state on **listening**, and tells the
+   worker to stay in listening mode for up to 1 s so you can say the sentence
+   next. The same applies to a silence-only utterance. Then say the sentence
+   normally and it is transcribed and typed as in step 3.
 
 Controls:
 
@@ -151,12 +162,39 @@ voxchat wake on       # start listening for the wake word
 voxchat wake off      # stop the worker (off)
 voxchat wake status   # wake: on (waiting|listening) or wake: off
 voxchat wake toggle   # same as SUPER + ALT + Z and the widget button
+voxchat autosend on   # press Enter after the next dictation (any mode)
+voxchat autosend off  # type text only (default)
 ```
 
-In wake mode: `voxchat status` shows `wake: on (waiting|listening)` and the
-configured phrases, and the widget shows the state line. Wake mode stays
-`waiting` or `listening` in game mode too. The state is saved as
-`wake=true|false` in `~/.config/voxchat/config`.
+In wake mode: `voxchat status` shows `wake: on (waiting|listening)`, the
+configured phrases, `wake_worker` (`running` or `not running`) and
+`wake_source` (`default mic` or the configured `source=`), so you can see at a
+glance whether the worker and its `parec` capture are up and which microphone
+they use. The daemon log shows `wake worker started ... source=...`,
+`wake worker ready: READY cpu` and `wake worker stdout closed` lines. The
+widget shows the state line even in game mode. Wake mode stays `waiting` or
+`listening` in game mode too. The state is saved as `wake=true|false` in
+`~/.config/voxchat/config`.
+
+## Auto-send after dictation (`auto_send`)
+
+`auto_send` is a boolean setting, default **false**: VoxChat only types the
+dictated text, like before. With `auto_send=true` it presses Enter right after
+the text is typed, so a chat message is sent in one go. It works in every
+dictation path: hold **Caps Lock**, hold **SUPER + ALT + V**, and wake-word
+mode.
+
+```sh
+voxchat config set auto_send on     # or off; reloads the daemon automatically
+voxchat autosend on|off|toggle      # same setting from the CLI
+```
+
+In the widget, click **Auto-send: ON / OFF**. The setting is saved as
+`auto_send=true|false` in `~/.config/voxchat/config`; `voxchat status` shows
+`auto_send: on|off`, and the log shows `auto_send: pressed Enter (dictation)`
+or `(wake)` and `auto_send Enter` at the end of the `dictated ...` line. If
+Enter could not be pressed, the log shows `auto_send failed: ...` and a
+desktop notification appears.
 
 ### Idle cost (measured on this PC)
 
@@ -207,6 +245,13 @@ bananas.") produced no wake event and no typed text.
 - With game mode on and wake mode on, the buffy phrase still typed
   "what time is it?" while push-to-talk stayed off and the wake worker stayed
   the same process. With wake mode off, game mode started no mic capture.
+- Wake-only pause follow-up: saying only "Buffy." fired the wake word, the
+  state stayed **listening**, the log said `only wake phrase heard ("Buffy."),
+  still listening for the sentence`, and the next sentence ("What time is
+  it?") was then typed into the focused scratch window.
+- Auto-send: with `auto_send=on`, the wake-mode sentence typed the text and
+  pressed Enter (the scratch window received the activate event and the log
+  showed `auto_send Enter`). With `auto_send=off`, only the text was typed.
 
 ## Test the pieces
 
@@ -280,6 +325,10 @@ Config file: `~/.config/voxchat/config` (key=value). Use
   `wake_silence_ms=1000`): see the wake-word section above. Off by default;
   `wake_words` is a comma-separated phrase list; `wake_silence_ms` is the
   silence after speech that ends a wake utterance.
+- **Auto-send** (`auto_send=false`): press Enter right after dictation in all
+  modes (Caps Lock, `SUPER + ALT + V`, wake mode). False types only. Also
+  `voxchat config set auto_send on|off`, `voxchat autosend`, or the widget's
+  **Auto-send** button.
 - **Noise gate** (`vad=true`): keeps silence and background noise from turning into
   text. Keep it on.
 - **Mic level** (`normalize=true`): normalizes each clip before STT.
@@ -390,6 +439,7 @@ Hyprland hotkey -> voxchat CLI -> Unix socket -> daemon
             -> vocabulary hint (vocab.txt + learned words) -> whisper-server
                (Vulkan GPU + Silero VAD) -> text
             -> wtype (or wl-copy + Ctrl+V) types into the focused window
+            -> auto_send=true: wtype -k Return right after typing
   speak     -> markdown cleaner -> sentence chunks -> kokoro worker (GPU)
                or piper -> paplay
   stop      -> kills current paplay child and drops pending chunks

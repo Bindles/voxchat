@@ -32,8 +32,10 @@ struct State {
     speaking: bool,
     game: bool,
     muted: bool,
+    auto_send: bool,
     wake: bool,
     wake_state: String,
+    wake_phrases: String,
 }
 
 impl State {
@@ -49,8 +51,12 @@ impl State {
                             "speaking" => self.speaking = on,
                             "game" => self.game = on,
                             "muted" => self.muted = on,
+                            "auto_send" => self.auto_send = on,
                             "wake" => self.wake = on,
                             "wake_state" => self.wake_state = v.to_string(),
+                            "wake_phrases" => {
+                                self.wake_phrases = v.replace(',', ", ");
+                            }
                             _ => {}
                         }
                     }
@@ -112,6 +118,8 @@ impl eframe::App for Widget {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (txt, col) = if !self.st.connected {
                             ("daemon off", egui::Color32::from_rgb(150, 150, 160))
+                        } else if self.st.wake && self.st.wake_state == "listening" {
+                            ("listening", egui::Color32::from_rgb(255, 176, 64))
                         } else if self.st.speaking {
                             ("speaking", egui::Color32::from_rgb(255, 176, 64))
                         } else if self.st.muted {
@@ -169,6 +177,26 @@ impl eframe::App for Widget {
                 }
                 ui.add_space(6.0);
 
+                // Auto-send toggle (press Enter after dictation).
+                let as_btn = if self.st.auto_send {
+                    egui::Button::new(
+                        egui::RichText::new("Auto-send: ON  (Enter)")
+                            .size(15.0)
+                            .strong(),
+                    )
+                    .fill(egui::Color32::from_rgb(96, 74, 150))
+                } else {
+                    egui::Button::new(egui::RichText::new("Auto-send: OFF").size(15.0).strong())
+                        .fill(egui::Color32::from_rgb(52, 56, 68))
+                };
+                if ui
+                    .add_sized([ui.available_width(), 34.0], as_btn)
+                    .clicked()
+                {
+                    self.act("autosend toggle");
+                }
+                ui.add_space(6.0);
+
                 // Game mode toggle.
                 let gm_btn = if self.st.game {
                     egui::Button::new(
@@ -214,37 +242,37 @@ impl eframe::App for Widget {
                 if self.st.game {
                     ui.label(
                         egui::RichText::new(
-                            "Caps Lock PTT is off. Double-tap Caps Lock or click here to leave game mode.",
+                            "Game mode ON: Caps Lock PTT is off. Double-tap Caps Lock to leave.",
                         )
-                        .size(11.5)
+                        .size(11.0)
                         .color(egui::Color32::from_rgb(255, 190, 120)),
                     );
-                } else if self.st.wake {
+                }
+                if self.st.wake {
                     let (txt, col) = if self.st.wake_state == "listening" {
                         (
-                            "Wake: listening... speak now",
+                            "Wake: listening... speak now".to_string(),
                             egui::Color32::from_rgb(255, 176, 64),
                         )
                     } else {
+                        let phrases = if self.st.wake_phrases.is_empty() {
+                            "wake word".to_string()
+                        } else {
+                            self.st.wake_phrases.clone()
+                        };
                         (
-                            "Wake: waiting for wake word",
+                            format!("Wake: waiting for {}", phrases),
                             egui::Color32::from_rgb(130, 190, 255),
                         )
                     };
                     ui.label(egui::RichText::new(txt).size(11.5).color(col));
+                }
+                if !self.st.game {
                     ui.label(
                         egui::RichText::new(
                             "Hold Caps Lock to talk. Double-tap Caps Lock for game mode.",
                         )
                         .size(11.0)
-                        .color(egui::Color32::from_rgb(150, 156, 170)),
-                    );
-                } else {
-                    ui.label(
-                        egui::RichText::new(
-                            "Hold Caps Lock to talk. Double-tap Caps Lock for game mode.",
-                        )
-                        .size(11.5)
                         .color(egui::Color32::from_rgb(150, 156, 170)),
                     );
                 }
@@ -265,8 +293,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("VoxChat")
             .with_app_id("voxchat-widget")
-            .with_inner_size([252.0, 240.0])
-            .with_min_inner_size([228.0, 210.0])
+            .with_inner_size([276.0, 304.0])
+            .with_min_inner_size([240.0, 274.0])
             .with_resizable(false)
             .with_always_on_top(),
         ..Default::default()

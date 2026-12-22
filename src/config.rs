@@ -4,6 +4,15 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Split a comma-separated wake phrase list, trimming blanks and duplicates.
+/// Accept true/false, on/off, yes/no and 1/0 in the config file.
+pub fn truthy(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "true" | "on" | "yes" | "1" | "enable"
+    )
+}
+
+/// Split a comma-separated wake phrase list, trimming blanks and duplicates.
 pub fn split_phrases(s: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for part in s.split(',') {
@@ -52,6 +61,8 @@ pub struct Config {
     pub rate: u32,
     pub inject_mode: String,
     pub paste_fallback: bool,
+    /// Press Enter after dictation text is typed (default false).
+    pub auto_send: bool,
     pub normalize: bool,
     pub autoread: bool,
     pub muted: bool,
@@ -98,6 +109,8 @@ language=en
 inject_mode=type
 # If typing fails, fall back to clipboard paste.
 paste_fallback=true
+# Press Enter right after the dictated text is typed, to send it (default off).
+auto_send=false
 # Normalize microphone level before transcription.
 normalize=true
 # Read new Freebuff Desktop replies aloud when true.
@@ -169,6 +182,7 @@ impl Default for Config {
             rate: get("rate").parse().unwrap_or(16000),
             inject_mode: get("inject_mode"),
             paste_fallback: get("paste_fallback") != "false",
+            auto_send: truthy(&get("auto_send")),
             normalize: get("normalize") != "false",
             autoread: get("autoread") == "true",
             muted: get("muted") == "true",
@@ -262,6 +276,7 @@ impl Config {
         if let Some(v) = get("language") { cfg.language = v; }
         if let Some(v) = get("inject_mode") { cfg.inject_mode = v; }
         if let Some(v) = get("paste_fallback") { cfg.paste_fallback = v != "false"; }
+        if let Some(v) = get("auto_send") { cfg.auto_send = truthy(&v); }
         if let Some(v) = get("normalize") { cfg.normalize = v != "false"; }
         if let Some(v) = get("autoread") { cfg.autoread = v == "true"; }
         if let Some(v) = get("muted") { cfg.muted = v == "true"; }
