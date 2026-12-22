@@ -14,7 +14,7 @@ Everything runs on this machine. No cloud. No accounts. No wrappers.
 | Core | One small Rust binary (`voxchat`, std only, ~3 MB RAM idle) | Fast start, low idle use |
 | Speech-to-text | whisper.cpp server, Vulkan GPU build, `ggml-small.en-q5_1` | RTX 3060 Vulkan: ~110 ms per 6.5 s clip |
 | Noise gate | Silero VAD (`ggml-silero-v5.1.2.bin`) | Silence/noise gives no text instead of hallucinated words |
-| Voice out | Piper TTS (`piper-tts`, `en_US-lessac-high`) + `paplay` | Natural local voice, fast CPU synthesis |
+| Voice out | Kokoro-82M (`kokoro-onnx` + ONNX Runtime on the RTX 3060, voice `af_heart`) + `paplay`; Piper as fallback | Natural warm voice, about 0.1-0.25 s to first audio on GPU |
 | Typing | `wtype` (Wayland virtual keyboard); clipboard paste fallback | Works in every focused window, including Electron |
 | Read aloud | `wl-paste` (selection/clipboard), `paplay` | No app support needed |
 | Freebuff Desktop auto-read | Node watcher over Freebuff's local IndexedDB log | Reads completed replies straight from disk |
@@ -56,6 +56,11 @@ voxchat speak "Hello Nick. **VoxChat** is ready."   # read text aloud (markdown 
 voxchat stop                                          # stop speaking
 voxchat speak-clipboard                               # read clipboard
 voxchat config set inject_mode paste                  # switch to clipboard paste
+voxchat voices                                         # list Kokoro and Piper voices
+voxchat config set engine kokoro                      # natural voice (default)
+voxchat config set engine piper                       # fast CPU fallback
+voxchat config set voice af_bella                     # Kokoro voice
+voxchat config set voice en_US-amy-medium             # Piper voice
   voxchat transcribe-file /path/clip.wav                # test STT on a 16 kHz mono WAV
 voxchat vocab                                          # show the current hint
 voxchat vocab add Kubernetes Zed                        # add words by hand
@@ -74,9 +79,30 @@ Config file: `~/.config/voxchat/config` (key=value). Use
   Download into `~/.local/share/voxchat/models/` from
   `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/<file>`, then
   `voxchat config set model <file>` and `voxchat restart`.
-- **Voice** (`voice=`): default `en_US-lessac-high` (clear female). `en_US-ryan-high`
-  (male) is also installed. Any Piper `.onnx` voice works: put `<name>.onnx` and
-  `<name>.onnx.json` in `~/.local/share/voxchat/voices/` and set `voice=<name>`.
+- **Engine** (`engine=`): default `kokoro` (Kokoro-82M, warm and natural).
+  `piper` is the fast CPU fallback.
+  - **Kokoro voices** (`voice=` with `engine=kokoro`): default `af_heart`.
+    Other warm picks: `af_bella`, `af_nicole`, `af_aoede`, `bf_emma`. Male:
+    `am_michael`, `am_onyx`, `am_fenrir`, `bm_george`. `voxchat voices` lists
+    the common ones; `python ~/.local/share/voxchat/tools/kokoro/bin/python
+    ~/.local/share/voxchat/kokoro-tts.py --list-voices` lists all 50+.
+  - **Piper voices** (`voice=` with `engine=piper`): `en_US-lessac-high` (old
+    default), `en_US-ryan-high`, `en_US-amy-medium`, `en_US-hfc_female-medium`,
+    `en_US-kristin-medium` are installed. Any Piper `.onnx` voice works: put
+    `<name>.onnx` and `<name>.onnx.json` in `~/.local/share/voxchat/voices/`
+    and set `voice=<name>`.
+  - **Speed** (`length_scale=`): works for both engines. For Kokoro it is
+    converted to speed (`speed = 1 / length_scale`).
+- **Voice samples:** `samples/` has the same warm line rendered with Kokoro
+  (`af_heart`, `af_bella`, `af_nicole`, `af_aoede`, `bf_emma`) and Piper
+  (`lessac-high`, `ryan-high`, `amy-medium`, `hfc_female-medium`,
+  `kristin-medium`). Hear them all:
+
+  ```sh
+  for f in ~/Projects/voxchat/samples/*.wav; do echo "$f"; paplay "$f"; done
+  ```
+
+  Re-render with `scripts/render-samples.sh`.
 - **Voice speed** (`length_scale=`): `1.0` normal, `0.9` faster, `1.15` slower.
 - **GPU/CPU** (`whisper_threads=6`): the Vulkan backend uses the RTX 3060; the CPU
   thread count matters only if the GPU is unavailable or `use_server=false`.
@@ -191,26 +217,31 @@ Hyprland hotkey -> voxchat CLI -> Unix socket -> daemon
             -> vocabulary hint (vocab.txt + learned words) -> whisper-server
                (Vulkan GPU + Silero VAD) -> text
             -> wtype (or wl-copy + Ctrl+V) types into the focused window
-  speak     -> markdown cleaner -> sentence chunks -> piper -> paplay
-  stop      -> kills current piper/paplay child (SIGTERM)
+  speak     -> markdown cleaner -> sentence chunks -> kokoro worker (GPU)
+               or piper -> paplay
+  stop      -> kills current paplay child and drops pending chunks
 ```
 
 Files:
 
 - `src/main.rs` CLI + doctor; `src/daemon.rs` socket daemon, workers;
   `src/audio.rs` recording/normalize/WAV; `src/stt.rs` whisper-server HTTP +
-  whisper-cli fallback; `src/tts.rs` markdown cleanup + Piper; `src/inject.rs`
+  whisper-cli fallback; `src/tts.rs` markdown cleanup + Kokoro worker/Piper;
+  `lib/kokoro-tts.py` Kokoro-82M ONNX worker; `src/inject.rs`
   wtype/clipboard; `src/vocab.rs` vocabulary hint + learning; `src/config.rs`
   settings; `src/util.rs` paths/log/notify.
 - `lib/freebuff-replies.cjs` Freebuff Desktop reply watcher (`--watch` auto-read,
   `--texts` typed text for vocabulary learning).
 - `vocab.txt` seed vocabulary (installed to `~/.config/voxchat/vocab.txt`).
 - `site/index.html` landing page; `docs/blog-post.md` how it was built and why it is fast.
-- `install.sh` build + install + models + hotkeys + autostart.
+- `install.sh` build + install + models (whisper, Kokoro, Piper) + hotkeys +
+  autostart.
+- `scripts/render-samples.sh` renders `samples/*.wav` with every installed voice.
 - `scripts/build-whisper.sh` builds whisper.cpp with Vulkan into `vendor/`.
 
 Installed files: `~/.local/bin/voxchat`,
-`~/.local/share/voxchat/{bin,models,voices,freebuff-replies.cjs}`,
+`~/.local/share/voxchat/{bin,models,models/kokoro,voices,kokoro-tts.py,freebuff-replies.cjs}`,
+`~/.local/share/voxchat/tools/{kokoro,piper-tts}` (uv-managed Python envs),
 `~/.config/voxchat/{config,vocab.txt}`, `~/.config/hypr/voxchat.lua`.
 State files: `~/.local/state/voxchat/{voxchat.log,whisper-server.log,
 vocab-learned.tsv,vocab-seen.txt}`.
@@ -222,6 +253,28 @@ into `vendor/` and builds with `-DGGML_VULKAN=ON` using the installed `glslc`
 (shaderc). No root packages were installed: Vulkan headers come from the fetched
 copy, and Piper runs from a `uv tool` environment inside
 `~/.local/share/voxchat/tools/`.
+
+## Voice engines (tested on this PC, RTX 3060)
+
+Same warm line ("Hey Nick. Everything is running smoothly. Take a breath, I have
+got this handled, and I am right here with you.", 6 s of audio) on each engine:
+
+| Engine / voice | Time to audio (warm) | Notes |
+| --- | --- | --- |
+| **Kokoro-82M `af_heart` on CUDA** | **0.17-0.23 s** (short chunk 0.04-0.13 s) | Default pick. Warm, natural female. Worker stays loaded in the daemon. |
+| Kokoro-82M on CPU (12 cores) | 1.0-1.9 s | Same voice, too slow for first-audio target; GPU used when present. |
+| Piper `en_US-lessac-high` | 1.14 s (old default) | Clear but flat. |
+| Piper `en_US-ryan-high` | 1.02 s | Male. |
+| Piper `en_US-amy-medium` | 0.64 s | Warmer, fast CPU. |
+| Piper `en_US-hfc_female-medium` | 0.60 s | Warm female, fast CPU. |
+| Piper `en_US-kristin-medium` | 0.61 s | Warm female, fast CPU. |
+| Coqui XTTS-v2 | not installed | Weights are CPML (non-commercial use only, including outputs); about 2.1 GB plus PyTorch; short sentence about 1-2 s on an RTX 3060. Slower than Kokoro and more restrictive. |
+
+The Kokoro runtime is a uv venv at `~/.local/share/voxchat/tools/kokoro`
+(`kokoro-onnx`, `onnxruntime-gpu` and the CUDA 13 wheel libs). VoxChat starts one
+persistent worker (`lib/kokoro-tts.py --serve`) in the daemon and sends JSON
+jobs over stdin, so the model loads once. If the GPU libs are missing it falls
+back to CPU by itself.
 
 ## Windows later
 

@@ -45,7 +45,34 @@ else
   say "         Build it with: scripts/build-whisper.sh"
 fi
 
-# Piper TTS (Python package in its own local tool env).
+# Kokoro-82M TTS (natural voice, ONNX Runtime in its own local tool env).
+KOKORO_DIR="$DATA/tools/kokoro"
+if [ ! -x "$KOKORO_DIR/bin/python" ]; then
+  say "Installing Kokoro-82M runtime with uv (ONNX Runtime, GPU when possible)..."
+  if command -v uv >/dev/null 2>&1; then
+    uv venv --python 3.12 "$KOKORO_DIR"
+    uv pip install --python "$KOKORO_DIR/bin/python" kokoro-onnx
+    # GPU build plus the CUDA 13 runtime wheels. On failure Kokoro uses CPU.
+    uv pip install --python "$KOKORO_DIR/bin/python" onnxruntime-gpu \
+      nvidia-cublas nvidia-cudnn-cu13 nvidia-cuda-nvrtc nvidia-curand nvidia-cufft \
+      || say "GPU runtime install failed; Kokoro will run on CPU."
+  else
+    say "ERROR: uv is needed to install the Kokoro runtime. Install uv or python-pip."
+    exit 1
+  fi
+fi
+install -m 644 "$ROOT/lib/kokoro-tts.py" "$DATA/kokoro-tts.py"
+mkdir -p "$DATA/models/kokoro"
+for f in kokoro-v1.0.onnx voices-v1.0.bin; do
+  if [ ! -f "$DATA/models/kokoro/$f" ]; then
+    say "Downloading Kokoro model file $f..."
+    curl -fL --progress-bar -o "$DATA/models/kokoro/$f.part" \
+      "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$f"
+    mv "$DATA/models/kokoro/$f.part" "$DATA/models/kokoro/$f"
+  fi
+done
+
+# Piper TTS (Python package in its own local tool env; fallback engine).
 if [ ! -x "$DATA/bin/piper" ] || [ ! -e "$DATA/bin/piper" ]; then
   say "Installing Piper TTS with uv..."
   if command -v uv >/dev/null 2>&1; then

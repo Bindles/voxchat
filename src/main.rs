@@ -40,7 +40,8 @@ USAGE
   voxchat vocab clear [all]       Clear learned words (and reset vocab.txt)
   voxchat vocab init              Write the default vocab.txt if missing
 
-  voxchat config [get KEY | set KEY VALUE]
+    voxchat config [get KEY | set KEY VALUE]
+  voxchat voices                  List available Kokoro and Piper voices
   voxchat transcribe-file FILE.wav  Test speech-to-text on a 16 kHz WAV
   voxchat version"
     );
@@ -127,14 +128,48 @@ fn doctor() -> i32 {
         }
     };
     check(cfg.model.exists(), "whisper model", &cfg.model.display().to_string());
-    check(cfg.voice.exists(), "piper voice", &cfg.voice.display().to_string());
+    println!("INFO {:<22} {} ({})", "speech engine", cfg.engine, cfg.voice);
+    if cfg.is_kokoro() {
+        let kdir = tts::kokoro_model_dir(&cfg);
+        check(
+            kdir.join("kokoro-v1.0.onnx").exists(),
+            "kokoro model",
+            &kdir.join("kokoro-v1.0.onnx").display().to_string(),
+        );
+        check(
+            kdir.join("voices-v1.0.bin").exists(),
+            "kokoro voices",
+            &kdir.join("voices-v1.0.bin").display().to_string(),
+        );
+        let py = tts::kokoro_python(&cfg);
+        check(
+            py.is_some(),
+            "kokoro runtime",
+            &py.map(|p| p.display().to_string())
+                .unwrap_or_else(|| "missing (run install.sh)".into()),
+        );
+        let script = tts::kokoro_script(&cfg);
+        check(script.exists(), "kokoro worker", &script.display().to_string());
+    } else {
+        let pv = cfg.piper_voice_path();
+        check(pv.exists(), "piper voice", &pv.display().to_string());
+    }
     check(!cfg.vad || cfg.vad_model.exists(), "vad model", &cfg.vad_model.display().to_string());
     let ws = cfg.bin_dir.join("whisper-server");
     check(ws.exists(), "whisper-server", &ws.display().to_string());
     let wc = cfg.bin_dir.join("whisper-cli");
     check(wc.exists(), "whisper-cli", &wc.display().to_string());
     let piper = tts::piper_bin(&cfg);
-    check(piper.is_some(), "piper", &piper.map(|p| p.display().to_string()).unwrap_or_else(|| "missing".into()));
+    if cfg.is_kokoro() {
+        println!(
+            "{} {:<22} {}",
+            if piper.is_some() { "OK  " } else { "INFO" },
+            "piper (fallback)",
+            piper.map(|p| p.display().to_string()).unwrap_or_else(|| "missing (optional)".into())
+        );
+    } else {
+        check(piper.is_some(), "piper", &piper.map(|p| p.display().to_string()).unwrap_or_else(|| "missing".into()));
+    }
     for (label, bin) in [
         ("wtype", "wtype"),
         ("wl-copy", "wl-copy"),
@@ -254,6 +289,49 @@ fn config_cmd(args: &[String]) -> i32 {
     }
 }
 
+fn voices_cmd() -> i32 {
+    let cfg = Config::load();
+    let kdir = tts::kokoro_model_dir(&cfg);
+    let kokoro_ok = tts::kokoro_python(&cfg).is_some() && kdir.join("voices-v1.0.bin").exists();
+    println!("engine: {}  voice: {}", cfg.engine, cfg.voice);
+    println!("\nKokoro voices (warm / natural: af_heart, af_bella, af_nicole, bf_emma; male: am_michael, am_onyx, bm_george):");
+    if !kokoro_ok {
+        println!("  (kokoro not installed; run install.sh)");
+    } else {
+        let all = [
+            "af_heart", "af_bella", "af_nicole", "af_aoede", "af_kore", "af_sarah",
+            "bf_emma", "af_river", "am_michael", "am_onyx", "am_fenrir", "bm_george",
+        ];
+        for v in all {
+            println!("  {} {}", if v == cfg.voice { "*" } else { " " }, v);
+        }
+        println!("  (all voices: python tools/kokoro/bin/python kokoro-tts.py --list-voices)");
+    }
+    println!("\nPiper voices in ~/.local/share/voxchat/voices:");
+    let dir = util::data_dir().join("voices");
+    let mut any = false;
+    if let Ok(rd) = fs::read_dir(&dir) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.strip_suffix(".onnx").map(|s| s.to_string())
+            })
+            .collect();
+        names.sort();
+        for n in names {
+            any = true;
+            let mark = if !cfg.is_kokoro() && n == cfg.voice { "*" } else { " " };
+            println!("  {} {}", mark, n);
+        }
+    }
+    if !any {
+        println!("  (none)");
+    }
+    println!("\nSwitch with: voxchat config set engine kokoro|piper  and  voxchat config set voice NAME");
+    0
+}
+
 fn vocab_cmd(args: &[String]) -> i32 {
     let cfg = Config::load();
     vocab::init_seed(false);
@@ -360,6 +438,7 @@ fn main() {
         }
         Some("doctor") => doctor(),
         Some("config") => config_cmd(&args[1..]),
+        Some("voices") => voices_cmd(),
         Some("vocab") => vocab_cmd(&args[1..]),
         Some("transcribe-file") => match args.get(1) {
             Some(p) => transcribe_file(p),

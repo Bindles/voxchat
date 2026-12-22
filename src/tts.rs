@@ -248,14 +248,231 @@ pub fn piper_bin(cfg: &Config) -> Option<std::path::PathBuf> {
 
 /// Synthesize one chunk to a WAV file with Piper.
 pub fn synth(cfg: &Config, text: &str, wav: &std::path::Path, slot: &PlayerSlot) -> Result<(), String> {
+    if cfg.is_kokoro() {
+        return synth_kokoro(cfg, text, wav, slot);
+    }
+    synth_piper(cfg, text, wav, slot)
+}
+
+pub fn kokoro_python(_cfg: &Config) -> Option<std::path::PathBuf> {
+    let p = util::data_dir()
+        .join("tools")
+        .join("kokoro")
+        .join("bin")
+        .join("python");
+    if p.exists() { Some(p) } else { None }
+}
+
+pub fn kokoro_script(cfg: &Config) -> std::path::PathBuf {
+    let _ = cfg;
+    let data = util::data_dir();
+    let installed = data.join("kokoro-tts.py");
+    if installed.exists() {
+        return installed;
+    }
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("lib")
+        .join("kokoro-tts.py");
+    repo
+}
+
+pub fn kokoro_model_dir(cfg: &Config) -> std::path::PathBuf {
+    let _ = cfg;
+    util::data_dir().join("models").join("kokoro")
+}
+
+/// Extra shared-library paths for the NVIDIA wheel packages inside the Kokoro
+/// tool venv (CUDA 13 onnxruntime-gpu). Empty when the CPU wheel is installed.
+fn kokoro_cuda_lib_dirs(cfg: &Config) -> Vec<std::path::PathBuf> {
+    let _ = cfg;
+    let tools = util::data_dir().join("tools").join("kokoro");
+    let lib = tools.join("lib");
+    let mut dirs = Vec::new();
+    let Ok(entries) = fs::read_dir(&lib) else {
+        return dirs;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("python") {
+            continue;
+        }
+        let nvidia = e.path().join("site-packages").join("nvidia");
+        let Ok(pkgs) = fs::read_dir(&nvidia) else { continue };
+        for p in pkgs.flatten() {
+            let d = p.path().join("lib");
+            if d.is_dir() {
+                dirs.push(d);
+            }
+            if p.file_name() == "cudnn" {
+                let d2 = p.path().join("lib");
+                if d2.is_dir() && !dirs.contains(&d2) {
+                    dirs.push(d2);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+struct KokoroWorker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+static KOKORO_WORKER: std::sync::Mutex<Option<KokoroWorker>> = std::sync::Mutex::new(None);
+
+fn spawn_kokoro(cfg: &Config) -> Result<KokoroWorker, String> {
+    use std::io::BufRead;
+    let python = kokoro_python(cfg).ok_or("kokoro runtime not installed (run install.sh)")?;
+    let script = kokoro_script(cfg);
+    if !script.exists() {
+        return Err(format!("kokoro worker script missing at {}", script.display()));
+    }
+    let model = kokoro_model_dir(cfg).join("kokoro-v1.0.onnx");
+    let voices = kokoro_model_dir(cfg).join("voices-v1.0.bin");
+    if !model.exists() || !voices.exists() {
+        return Err(format!(
+            "kokoro models missing in {} (run install.sh)",
+            kokoro_model_dir(cfg).display()
+        ));
+    }
+    let mut cmd = Command::new(&python);
+    cmd.args([
+        script.to_string_lossy().as_ref(),
+        "--serve",
+        "--model",
+        model.to_string_lossy().as_ref(),
+        "--voices",
+        voices.to_string_lossy().as_ref(),
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let dirs = kokoro_cuda_lib_dirs(cfg);
+    if !dirs.is_empty() {
+        let extra = dirs
+            .iter()
+            .map(|d| d.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        let old = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+        let joined = if old.is_empty() {
+            extra
+        } else {
+            format!("{}:{}", extra, old)
+        };
+        cmd.env("LD_LIBRARY_PATH", joined);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot start kokoro worker: {}", e))?;
+    let stdin = child.stdin.take().ok_or("kokoro worker has no stdin")?;
+    let stdout = child.stdout.take().ok_or("kokoro worker has no stdout")?;
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(n) if n > 0 && line.contains("\"ready\"") => {}
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("kokoro worker failed to start: {}", line.trim()));
+        }
+    }
+    Ok(KokoroWorker {
+        child,
+        stdin,
+        stdout: reader,
+    })
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn synth_kokoro(cfg: &Config, text: &str, wav: &std::path::Path, _slot: &PlayerSlot) -> Result<(), String> {
+    use std::io::BufRead;
+    let speed = if cfg.length_scale > 0.0 {
+        (1.0 / cfg.length_scale).clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    let job = format!(
+        "{{\"text\":\"{}\",\"voice\":\"{}\",\"speed\":{:.2},\"out\":\"{}\"}}\n",
+        json_escape(text),
+        json_escape(&cfg.voice),
+        speed,
+        json_escape(&wav.to_string_lossy()),
+    );
+    let mut guard = KOKORO_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    for attempt in 0..2 {
+        if guard.is_none() {
+            match spawn_kokoro(cfg) {
+                Ok(w) => *guard = Some(w),
+                Err(e) => return Err(e),
+            }
+        }
+        let w = guard.as_mut().unwrap();
+        let write_ok = w
+            .stdin
+            .write_all(job.as_bytes())
+            .and_then(|_| w.stdin.flush());
+        let mut reply = String::new();
+        let read_res = if write_ok.is_ok() {
+            w.stdout.read_line(&mut reply)
+        } else {
+            Ok(0)
+        };
+        match read_res {
+            Ok(n) if n > 0 => {
+                if reply.contains("\"ok\": true") {
+                    if wav.exists() {
+                        return Ok(());
+                    }
+                    return Err("kokoro wrote no audio".into());
+                }
+                // Model/voice errors are real errors; do not respawn for those.
+                if reply.contains("\"ok\": false") && !reply.contains("load failed") {
+                    return Err(format!("kokoro failed: {}", reply.trim()));
+                }
+                // Worker failed to load or died: drop it and retry once.
+            }
+            _ => {}
+        }
+        if let Some(mut w) = guard.take() {
+            let _ = w.child.kill();
+            let _ = w.child.wait();
+        }
+        if attempt == 1 {
+            return Err(format!("kokoro worker failed: {}", reply.trim()));
+        }
+    }
+    Err("kokoro worker failed".into())
+}
+
+fn synth_piper(cfg: &Config, text: &str, wav: &std::path::Path, slot: &PlayerSlot) -> Result<(), String> {
     let bin = piper_bin(cfg).ok_or("piper is not installed")?;
-    if !cfg.voice.exists() {
-        return Err(format!("voice model not found at {}", cfg.voice.display()));
+    let voice = cfg.piper_voice_path();
+    if !voice.exists() {
+        return Err(format!("voice model not found at {}", voice.display()));
     }
     let mut child = Command::new(&bin)
         .args([
             "-m",
-            &cfg.voice.to_string_lossy(),
+            &voice.to_string_lossy(),
             "-f",
             &wav.to_string_lossy(),
             "--length-scale",
@@ -303,6 +520,23 @@ pub fn play(cfg: &Config, wav: &std::path::Path, slot: &PlayerSlot) -> Result<()
     let _ = child.wait();
     slot.clear();
     Ok(())
+}
+
+/// Load the Kokoro worker (and warm CUDA kernels) at daemon start so the
+/// first reply does not pay model load time.
+pub fn warmup(cfg: &Config) {
+    if !cfg.is_kokoro() {
+        return;
+    }
+    let wav = util::runtime_dir().join("kokoro-warmup.wav");
+    let slot = PlayerSlot::default();
+    match synth_kokoro(cfg, "Ready.", &wav, &slot) {
+        Ok(()) => {
+            util::log("kokoro worker ready");
+            remove_quiet(&wav);
+        }
+        Err(e) => util::log(&format!("kokoro warmup failed: {}", e)),
+    }
 }
 
 pub fn temp_wav(counter: u64) -> std::path::PathBuf {

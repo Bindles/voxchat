@@ -129,6 +129,11 @@ pub fn run(cfg: Config) {
         }
     }
 
+    // Load the Kokoro voice worker now so the first reply is fast.
+    {
+        let cfg2 = lock(&core).cfg.clone();
+        thread::spawn(move || tts::warmup(&cfg2));
+    }
     // Dictation worker.
     {
         let core2 = core.clone();
@@ -583,6 +588,7 @@ fn tts_worker(core: Arc<Mutex<Core>>, rx: Receiver<SpeakJob>) {
                 c.tts_counter += 1;
                 tts::temp_wav(c.tts_counter)
             };
+            let synth_t0 = Instant::now();
             if let Err(e) = tts::synth(&cfg, &chunk, &wav, &slot) {
                 let cancelled = {
                     let c = lock(&core);
@@ -594,6 +600,12 @@ fn tts_worker(core: Arc<Mutex<Core>>, rx: Receiver<SpeakJob>) {
                 tts::remove_quiet(&wav);
                 break;
             }
+            util::log(&format!(
+                "tts synth {} ms (engine={} voice={})",
+                synth_t0.elapsed().as_millis(),
+                cfg.engine,
+                cfg.voice
+            ));
             {
                 let c = lock(&core);
                 if c.muted || c.tts_gen != job.gen {
@@ -742,7 +754,18 @@ fn status_text(core: &Arc<Mutex<Core>>) -> String {
     s.push_str(&format!("autoread: {}\n", if c.autoread { "yes" } else { "no" }));
     s.push_str(&format!("whisper-server: {}\n", if stt::server_ready(&c.cfg) { "ready" } else { "not ready" }));
     s.push_str(&format!("model: {} ({})\n", c.cfg.model.display(), if c.cfg.model.exists() { "ok" } else { "missing" }));
-    s.push_str(&format!("voice: {} ({})\n", c.cfg.voice.display(), if c.cfg.voice.exists() { "ok" } else { "missing" }));
+    s.push_str(&format!("engine: {}\n", c.cfg.engine));
+    let voice_ok = if c.cfg.is_kokoro() {
+        tts::kokoro_python(&c.cfg).is_some()
+            && tts::kokoro_model_dir(&c.cfg).join("voices-v1.0.bin").exists()
+    } else {
+        c.cfg.piper_voice_path().exists()
+    };
+    s.push_str(&format!(
+        "voice: {} ({})\n",
+        c.cfg.voice,
+        if voice_ok { "ok" } else { "missing" }
+    ));
     s.push_str(&format!("inject_mode: {}\n", c.cfg.inject_mode));
     let (vocab_words, vocab_learned) = vocab::prompt_stats(&c.cfg);
     s.push_str(&format!(

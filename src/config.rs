@@ -6,7 +6,11 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub model: PathBuf,
-    pub voice: PathBuf,
+    /// Speech engine: "kokoro" (default, natural) or "piper".
+    pub engine: String,
+    /// Voice name for the active engine (Kokoro id like af_heart, or Piper
+    /// voice file name like en_US-amy-medium).
+    pub voice: String,
     pub bin_dir: PathBuf,
     pub host: String,
     pub port: u16,
@@ -36,8 +40,12 @@ pub const DEFAULTS: &str = "\
 # VoxChat settings (key=value). Run `voxchat config set KEY VALUE` or edit by hand.
 # Speech-to-text model file in ~/.local/share/voxchat/models (or a full path).
 model=ggml-small.en-q5_1.bin
-# Text-to-speech voice in ~/.local/share/voxchat/voices (or a full path).
-voice=en_US-lessac-high
+# Speech engine: kokoro (natural, GPU/CPU via ONNX) or piper (fast CPU).
+engine=kokoro
+# Voice for the active engine. Kokoro ids: af_heart, af_bella, am_michael, ...
+# Piper names: en_US-amy-medium, en_US-hfc_female-medium, en_US-lessac-high, ...
+# List what is installed: voxchat voices
+voice=af_heart
 # Recording source. Empty = default PipeWire/Pulse microphone.
 source=
 # Capture rate. whisper.cpp wants 16000.
@@ -83,9 +91,22 @@ impl Default for Config {
         let values = parse_text(DEFAULTS);
         let get = |k: &str| values.get(k).cloned().unwrap_or_default();
         let bin_dir = data.join("bin");
+        let mut engine = get("engine");
+        if engine.is_empty() {
+            engine = "kokoro".into();
+        }
+        let mut voice = get("voice");
+        if voice.is_empty() {
+            voice = if engine == "piper" {
+                "en_US-lessac-high".into()
+            } else {
+                "af_heart".into()
+            };
+        }
         Config {
             model: resolve(&data.join("models"), &get("model")),
-            voice: resolve_voice(&data.join("voices"), &get("voice")),
+            engine,
+            voice,
             bin_dir,
             host: get("whisper_host"),
             port: get("whisper_port").parse().unwrap_or(8178),
@@ -125,15 +146,6 @@ fn resolve(dir: &std::path::Path, v: &str) -> PathBuf {
     }
 }
 
-fn resolve_voice(dir: &std::path::Path, v: &str) -> PathBuf {
-    let p = resolve(dir, v);
-    if p.extension().map(|e| e == "onnx").unwrap_or(false) {
-        p
-    } else {
-        p.with_extension("onnx")
-    }
-}
-
 pub fn parse_text(text: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in text.lines() {
@@ -150,6 +162,21 @@ pub fn parse_text(text: &str) -> BTreeMap<String, String> {
 }
 
 impl Config {
+    /// Path to the active Piper voice model (`voice` may be a bare name or a path).
+    pub fn piper_voice_path(&self) -> PathBuf {
+        let data = util::data_dir();
+        let p = resolve(&data.join("voices"), &self.voice);
+        if p.extension().map(|e| e == "onnx").unwrap_or(false) {
+            p
+        } else {
+            p.with_extension("onnx")
+        }
+    }
+
+    pub fn is_kokoro(&self) -> bool {
+        !matches!(self.engine.as_str(), "piper")
+    }
+
     pub fn load() -> Config {
         let mut cfg = Config::default();
         let path = util::config_path();
@@ -160,7 +187,8 @@ impl Config {
         let data = util::data_dir();
         let get = |k: &str| map.get(k).cloned();
         if let Some(v) = get("model") { cfg.model = resolve(&data.join("models"), &v); }
-        if let Some(v) = get("voice") { cfg.voice = resolve_voice(&data.join("voices"), &v); }
+        if let Some(v) = get("engine") { cfg.engine = v; }
+        if let Some(v) = get("voice") { cfg.voice = v; }
         if let Some(v) = get("source") { cfg.source = v; }
         if let Some(v) = get("rate") { cfg.rate = v.parse().unwrap_or(cfg.rate); }
         if let Some(v) = get("language") { cfg.language = v; }
