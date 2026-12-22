@@ -3,6 +3,38 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
+/// Split a comma-separated wake phrase list, trimming blanks and duplicates.
+pub fn split_phrases(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in s.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+/// Effective wake phrases (never empty).
+pub fn wake_phrases(cfg: &Config) -> Vec<String> {
+    let list = split_phrases(&cfg.wake_words.join(","));
+    if !list.is_empty() {
+        return list;
+    }
+    let w = split_phrases(&cfg.wake_word);
+    if !w.is_empty() {
+        let mut v = w;
+        if !v.iter().any(|p| p.eq_ignore_ascii_case("buffy")) {
+            v.push("buffy".into());
+        }
+        return v;
+    }
+    vec!["pineapple".into(), "buffy".into()]
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub model: PathBuf,
@@ -27,8 +59,10 @@ pub struct Config {
     pub game_mode: bool,
     /// Wake-word mode: always-on small KWS listens for `wake_word` on CPU.
     pub wake: bool,
-    /// Phrase that starts dictation (default "pineapple").
+    /// Primary wake phrase (first of `wake_words`; kept for old configs).
     pub wake_word: String,
+    /// Wake phrases that start dictation (default pineapple, buffy).
+    pub wake_words: Vec<String>,
     /// Silence after speech (ms) that ends a wake-mode utterance.
     pub wake_silence_ms: u64,
     pub notify: bool,
@@ -74,7 +108,9 @@ game_mode=false
 # Wake-word mode (off by default). Small CPU keyword spotter listens for the
 # wake word, then whisper transcribes until about 1 s of silence.
 wake=false
-# Wake phrase (English words; any phrase the KWS BPE tokens can spell).
+# Wake phrases, comma-separated (English words the KWS BPE tokens can spell).
+# Default list: pineapple and buffy. wake_word= stays a one-phrase alias.
+wake_words=pineapple,buffy
 wake_word=pineapple
 # Silence in ms after speech that ends a wake-mode utterance.
 wake_silence_ms=1000
@@ -138,13 +174,17 @@ impl Default for Config {
             muted: get("muted") == "true",
             game_mode: get("game_mode") == "true",
             wake: get("wake") == "true",
-            wake_word: {
-                let w = get("wake_word");
-                if w.trim().is_empty() {
-                    "pineapple".into()
+            wake_words: {
+                let list = split_phrases(&get("wake_words"));
+                if list.is_empty() {
+                    vec!["pineapple".into(), "buffy".into()]
                 } else {
-                    w
+                    list
                 }
+            },
+            wake_word: {
+                let list = split_phrases(&get("wake_words"));
+                list.first().cloned().unwrap_or_else(|| "pineapple".into())
             },
             wake_silence_ms: get("wake_silence_ms").parse().unwrap_or(1000),
             notify: get("notify") != "false",
@@ -227,7 +267,27 @@ impl Config {
         if let Some(v) = get("muted") { cfg.muted = v == "true"; }
         if let Some(v) = get("game_mode") { cfg.game_mode = v == "true"; }
         if let Some(v) = get("wake") { cfg.wake = v == "true"; }
-        if let Some(v) = get("wake_word") { if !v.trim().is_empty() { cfg.wake_word = v; } }
+        {
+            let mut words = match get("wake_words") {
+                Some(v) if !split_phrases(&v).is_empty() => split_phrases(&v),
+                _ => {
+                    let mut w = match get("wake_word") {
+                        Some(v) if !split_phrases(&v).is_empty() => split_phrases(&v),
+                        _ => vec!["pineapple".to_string()],
+                    };
+                    // Old single-phrase configs still get the "buffy" alias.
+                    if !w.iter().any(|p| p.eq_ignore_ascii_case("buffy")) {
+                        w.push("buffy".into());
+                    }
+                    w
+                }
+            };
+            if words.is_empty() {
+                words = vec!["pineapple".into(), "buffy".into()];
+            }
+            cfg.wake_word = words[0].clone();
+            cfg.wake_words = words;
+        }
         if let Some(v) = get("wake_silence_ms") { cfg.wake_silence_ms = v.parse().unwrap_or(cfg.wake_silence_ms); }
         if let Some(v) = get("notify") { cfg.notify = v != "false"; }
         if let Some(v) = get("length_scale") { cfg.length_scale = v.parse().unwrap_or(cfg.length_scale); }

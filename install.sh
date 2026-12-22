@@ -173,7 +173,7 @@ o.bind("SUPER + ALT + A", "VoxChat: auto-read Freebuff replies", vox .. " autore
 o.bind("SUPER + ALT + W", "VoxChat: open widget", vox .. " widget")
 -- Toggle game mode (Caps Lock push-to-talk fully off). Double-tap Caps Lock does the same.
 o.bind("SUPER + ALT + G", "VoxChat: toggle game mode", vox .. " game toggle")
--- Toggle wake-word mode (off by default; phrase in config wake_word).
+-- Toggle wake-word mode (off by default; phrases in config wake_words).
 o.bind("SUPER + ALT + Z", "VoxChat: toggle wake mode", vox .. " wake toggle")
 
 -- Keep the widget small, floating and pinned above other windows.

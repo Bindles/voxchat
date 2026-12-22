@@ -36,7 +36,7 @@ USAGE
   voxchat mute [on|off|toggle]    Mute / unmute speech
   voxchat autoread [on|off|toggle]  Read new Freebuff Desktop replies
   voxchat game [on|off|toggle]    Game mode (Caps Lock PTT off)
-  voxchat wake [on|off|toggle|status]  Wake-word mode (phrase in config wake_word)
+  voxchat wake [on|off|toggle|status]  Wake-word mode (phrases in config wake_words)
   voxchat widget                  Open the small VoxChat widget (auto-read/game)
   voxchat vocab [show]            Show the whisper vocabulary hint and learned words
   voxchat vocab add WORD...       Add words to ~/.config/voxchat/vocab.txt
@@ -200,10 +200,10 @@ fn doctor() -> i32 {
         &wake_vad.display().to_string(),
     );
     println!(
-        "INFO {:<22} {} (phrase: {})",
+        "INFO {:<22} {} (phrases: {})",
         "wake mode",
         if cfg.wake { "on" } else { "off" },
-        cfg.wake_word
+        config::wake_phrases(&cfg).join(", ")
     );
     let piper = tts::piper_bin(&cfg);
     if cfg.is_kokoro() {

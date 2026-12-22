@@ -70,9 +70,40 @@ pub fn notify(cfg_notify: bool, msg: &str) {
     if !cfg_notify {
         return;
     }
-    let _ = Command::new("notify-send")
+    // Drop Freebuff's AppImage lib dir: its old libnotify breaks notify-send
+    // with a missing-symbol error, so the popup never appears.
+    let ok = Command::new("notify-send")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD")
         .args(["-a", "VoxChat", "-t", "1800", "VoxChat", msg])
-        .status();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        // Fallback: call the D-Bus notification API directly.
+        let _ = Command::new("gdbus")
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_PRELOAD")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.Notify",
+                "VoxChat",
+                "0",
+                "",
+                "VoxChat",
+                msg,
+                "[]",
+                "{}",
+                "1800",
+            ])
+            .status();
+    }
 }
 
 pub fn expand_tilde(s: &str) -> PathBuf {

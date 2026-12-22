@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::util;
 use crate::{audio, inject, stt, tts, vocab, wake};
 use std::fs;
@@ -114,6 +114,20 @@ pub fn run(cfg: Config) {
         }
     };
     let _ = fs::write(rt.join("voxchat.pid"), format!("{}\n", std::process::id()));
+    // Freebuff Desktop launches us with its AppImage lib dir in LD_LIBRARY_PATH.
+    // That old libnotify breaks system tools (notify-send: missing symbol), so
+    // drop mount entries and keep anything else.
+    if let Ok(v) = std::env::var("LD_LIBRARY_PATH") {
+        let kept: Vec<&str> = v
+            .split(':')
+            .filter(|p| !p.is_empty() && !p.contains(".mount_freebu"))
+            .collect();
+        if kept.is_empty() {
+            std::env::remove_var("LD_LIBRARY_PATH");
+        } else {
+            std::env::set_var("LD_LIBRARY_PATH", kept.join(":"));
+        }
+    }
     util::log(&format!("daemon starting pid={} model={}", std::process::id(), cfg.model.display()));
 
     let core = Arc::new(Mutex::new(Core::new(cfg)));
@@ -166,8 +180,8 @@ pub fn run(cfg: Config) {
     if lock(&core).autoread {
         start_autoread(&core, &tts_tx);
     }
-    // Wake-word listener (off by default; paused in game mode).
-    if lock(&core).wake && !lock(&core).game_mode {
+    // Wake-word listener (off by default; stays on in game mode too).
+    if lock(&core).wake {
         start_wake(&core);
     }
     // Vocabulary learner (periodic, low CPU).
@@ -365,20 +379,20 @@ fn handle_command(
             (format!("autoread {}", if want { "on" } else { "off" }), false)
         }
         "reload" => {
-            let (old_wake, old_word) = {
+            let (old_wake, old_words) = {
                 let c = lock(core);
-                (c.wake, c.cfg.wake_word.clone())
+                (c.wake, config::wake_phrases(&c.cfg))
             };
-            let (new_wake, new_word, game) = {
+            let (new_wake, new_words) = {
                 let mut c = lock(core);
                 c.cfg = Config::load();
                 c.muted = c.cfg.muted;
                 c.game_mode = c.cfg.game_mode;
                 c.wake = c.cfg.wake;
-                (c.wake, c.cfg.wake_word.clone(), c.game_mode)
+                (c.wake, config::wake_phrases(&c.cfg))
             };
-            if new_wake != old_wake || (new_wake && new_word != old_word) {
-                if new_wake && !game {
+            if new_wake != old_wake || (new_wake && new_words != old_words) {
+                if new_wake {
                     start_wake(core);
                 } else {
                     stop_wake(core);
@@ -519,17 +533,14 @@ fn set_game_mode(core: &Arc<Mutex<Core>>, on: bool) -> String {
         (changed, c.cfg.notify)
     };
     if changed {
-        if on {
-            stop_wake(core);
-        } else if lock(core).wake {
-            start_wake(core);
-        }
+        // Game mode only turns push-to-talk off. Wake mode keeps listening
+        // (when it is on) and the microphone path is not touched.
         util::log(&format!("game mode {}", if on { "on" } else { "off" }));
         if notify {
             util::notify(
                 true,
                 if on {
-                    "Game mode ON: Caps Lock push-to-talk is off. Double-tap Caps Lock or use the VoxChat widget to leave."
+                    "Game mode ON: Caps Lock push-to-talk is off. Wake mode stays on. Double-tap Caps Lock or use the VoxChat widget to leave."
                 } else {
                     "Game mode OFF: Caps Lock push-to-talk is on"
                 },
@@ -544,16 +555,8 @@ fn wake_status_text(core: &Arc<Mutex<Core>>) -> String {
     if !c.wake {
         return "wake: off".into();
     }
-    if c.game_mode {
-        return format!(
-            "wake: on (paused: game mode; phrase: {})",
-            c.cfg.wake_word
-        );
-    }
-    format!(
-        "wake: on ({}, phrase: {})",
-        c.wake_state, c.cfg.wake_word
-    )
+    let phrases = config::wake_phrases(&c.cfg).join(", ");
+    format!("wake: on ({}, phrases: {})", c.wake_state, phrases)
 }
 
 fn wake_command(core: &Arc<Mutex<Core>>, arg: &str) -> (String, bool) {
@@ -561,10 +564,7 @@ fn wake_command(core: &Arc<Mutex<Core>>, arg: &str) -> (String, bool) {
     match a.as_str() {
         "" | "status" => (wake_status_text(core), false),
         "on" | "true" | "1" | "enable" | "off" | "false" | "0" | "disable" | "toggle" => {
-            let (cur, game) = {
-                let c = lock(core);
-                (c.wake, c.game_mode)
-            };
+            let cur = lock(core).wake;
             let want = parse_toggle(&a, cur);
             {
                 let mut c = lock(core);
@@ -577,18 +577,10 @@ fn wake_command(core: &Arc<Mutex<Core>>, arg: &str) -> (String, bool) {
                 util::log("wake mode off");
                 return ("wake off".into(), false);
             }
-            if game {
-                stop_wake(core);
-                util::log("wake mode on (paused: game mode)");
-                return (
-                    "wake on (paused: game mode; wakes when game mode is off)".into(),
-                    false,
-                );
-            }
             start_wake(core);
-            let word = lock(core).cfg.wake_word.clone();
-            util::log(&format!("wake mode on (phrase: {})", word));
-            (format!("wake on (waiting for: {})", word), false)
+            let phrases = config::wake_phrases(&lock(core).cfg).join(", ");
+            util::log(&format!("wake mode on (phrases: {})", phrases));
+            (format!("wake on (waiting for: {})", phrases), false)
         }
         _ => (
             format!("wake: unknown argument {} (use on|off|toggle|status)", arg),
@@ -597,24 +589,26 @@ fn wake_command(core: &Arc<Mutex<Core>>, arg: &str) -> (String, bool) {
     }
 }
 
-/// Remove a leading wake phrase from transcribed text (e.g. "Pineapple,").
-fn strip_wake_word(wake_word: &str, text: &str) -> String {
+/// Remove a leading wake phrase from transcribed text (e.g. "Buffy, ...").
+fn strip_wake_word(wake_words: &[String], text: &str) -> String {
     let t = text.trim();
-    let w = wake_word.trim();
-    if w.is_empty() {
-        return t.to_string();
-    }
     let tl = t.to_lowercase();
-    let wl = w.to_lowercase();
-    if tl.starts_with(&wl) && t.is_char_boundary(w.len()) {
-        let rest = &t[w.len()..];
-        let rest = rest.trim_start_matches(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-' | '—' | '–')
-        });
-        return rest.trim().to_string();
-    }
-    if tl == wl {
-        return String::new();
+    let mut phrases: Vec<&str> = wake_words
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    phrases.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    for w in phrases {
+        let wl = w.to_lowercase();
+        if tl.starts_with(&wl) && t.is_char_boundary(w.len()) {
+            let rest = &t[w.len()..];
+            let rest = rest.trim_start_matches(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-' | '—' | '–')
+            });
+            return rest.trim().to_string();
+        }
     }
     t.to_string()
 }
@@ -630,7 +624,7 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
         let _ = ch.kill();
         let _ = ch.wait();
     }
-    if !cfg.wake || lock(core).game_mode {
+    if !cfg.wake {
         lock(core).wake_state = "off".into();
         return;
     }
@@ -645,11 +639,13 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
     let model_dir = wake::model_dir(&cfg);
     let vad = wake::vad_model(&cfg);
     let silence = cfg.wake_silence_ms.clamp(400, 5000).to_string();
+    let phrases = config::wake_phrases(&cfg);
+    let phrases_arg = phrases.join(",");
     let mut cmd = Command::new(&python);
     cmd.arg(&script)
         .args(["--model-dir", &model_dir.to_string_lossy()])
         .args(["--vad-model", &vad.to_string_lossy()])
-        .args(["--wake-word", &cfg.wake_word])
+        .args(["--wake-words", &phrases_arg])
         .args(["--silence-ms", &silence])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -674,9 +670,9 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
         c.wake_state = "waiting".into();
     }
     util::log(&format!(
-        "wake worker started gen={} phrase={} source={}",
+        "wake worker started gen={} phrases={} source={}",
         gen,
-        cfg.wake_word,
+        phrases_arg,
         if cfg.source.is_empty() { "default" } else { &cfg.source }
     ));
     if let Some(out) = stdout {
@@ -690,7 +686,7 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
                 }
                 let active = {
                     let c = lock(&core2);
-                    c.wake && !c.game_mode && c.wake_gen == gen
+                    c.wake && c.wake_gen == gen
                 };
                 if !active {
                     continue;
@@ -712,7 +708,7 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
                     }
                     let active2 = {
                         let c = lock(&core2);
-                        c.wake && !c.game_mode && c.wake_gen == gen
+                        c.wake && c.wake_gen == gen
                     };
                     if active2 {
                         lock(&core2).wake_state = "waiting".into();
@@ -768,14 +764,14 @@ fn handle_wake_utterance(core: &Arc<Mutex<Core>>, cfg: &Config, pcm: &[u8], gen:
         util::log("wake: no speech in utterance");
         return;
     }
-    let cleaned = strip_wake_word(&cfg.wake_word, &text);
+    let cleaned = strip_wake_word(&config::wake_phrases(cfg), &text);
     if cleaned.trim().is_empty() {
         util::log(&format!("wake: only wake word heard (\"{}\")", text));
         return;
     }
     let active = {
         let c = lock(core);
-        c.wake && !c.game_mode && c.wake_gen == gen
+        c.wake && c.wake_gen == gen
     };
     if !active {
         return;
@@ -1241,17 +1237,13 @@ fn status_text(core: &Arc<Mutex<Core>>) -> String {
     s.push_str(&format!("speaking: {}\n", if c.speaking { "yes" } else { "no" }));
     s.push_str(&format!("game_mode: {}\n", if c.game_mode { "on" } else { "off" }));
     if c.wake {
-        if c.game_mode {
-            s.push_str("wake: on (paused: game mode)\n");
-        } else {
-            s.push_str(&format!("wake: on ({})\n", c.wake_state));
-        }
+        s.push_str(&format!("wake: on ({})\n", c.wake_state));
     } else {
         s.push_str("wake: off\n");
     }
     s.push_str(&format!(
-        "wake_word: {}\n",
-        c.cfg.wake_word
+        "wake_words: {}\n",
+        config::wake_phrases(&c.cfg).join(", ")
     ));
     s.push_str(&format!("whisper-server: {}\n", if stt::server_ready(&c.cfg) { "ready" } else { "not ready" }));
     s.push_str(&format!("model: {} ({})\n", c.cfg.model.display(), if c.cfg.model.exists() { "ok" } else { "missing" }));

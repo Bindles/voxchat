@@ -16,7 +16,8 @@ Protocol on stdout (one line each):
 
 Mic input: parec (PipeWire/Pulse compatibility), raw s16le 16 kHz mono from the
 default source or --source name. --wav FILE feeds a 16 kHz mono s16 WAV instead
-(tests).
+(tests). Wake phrases: pass --wake-words "pineapple,buffy" (or repeat
+--wake-word); default is pineapple and buffy.
 """
 import argparse
 import base64
@@ -71,21 +72,29 @@ def find_kws_dir(model_dir):
     raise RuntimeError(f"KWS model not found in {model_dir}")
 
 
-def build_keywords(kws_dir, phrase, out_path):
+def build_keywords(kws_dir, phrases, out_path):
     import sherpa_onnx
 
-    phrase = " ".join(phrase.strip().upper().split())
-    toks = sherpa_onnx.text2token(
-        [phrase],
-        tokens=os.path.join(kws_dir, "tokens.txt"),
-        tokens_type="bpe",
-        bpe_model=os.path.join(kws_dir, "bpe.model"),
-    )
-    pieces = toks[0]
-    if not pieces:
-        raise RuntimeError(f"cannot tokenize wake phrase {phrase!r}")
+    lines = []
+    for raw in phrases:
+        phrase = " ".join(str(raw).strip().upper().split())
+        if not phrase:
+            continue
+        toks = sherpa_onnx.text2token(
+            [phrase],
+            tokens=os.path.join(kws_dir, "tokens.txt"),
+            tokens_type="bpe",
+            bpe_model=os.path.join(kws_dir, "bpe.model"),
+        )
+        pieces = toks[0]
+        if not pieces:
+            raise RuntimeError(f"cannot tokenize wake phrase {phrase!r}")
+        lines.append(" ".join(pieces) + " @" + phrase)
+    if not lines:
+        raise RuntimeError("no wake phrases given")
     with open(out_path, "w") as f:
-        f.write(" ".join(pieces) + " @" + phrase + "\n")
+        f.write("\n".join(lines) + "\n")
+    return lines
 
 
 def load_kws(args, keywords_file):
@@ -181,7 +190,17 @@ def main():
     ap = argparse.ArgumentParser(description="VoxChat wake-word worker (sherpa-onnx KWS + Silero VAD)")
     ap.add_argument("--model-dir", default=default_model_dir())
     ap.add_argument("--vad-model", default=None)
-    ap.add_argument("--wake-word", default="pineapple")
+    ap.add_argument(
+        "--wake-word",
+        action="append",
+        default=[],
+        help="wake phrase (repeatable; commas also split phrases)",
+    )
+    ap.add_argument(
+        "--wake-words",
+        default="",
+        help="comma-separated wake phrases (default: pineapple,buffy)",
+    )
     ap.add_argument("--source", default="")
     ap.add_argument("--silence-ms", type=int, default=1000)
     ap.add_argument("--keywords-score", type=float, default=1.0)
@@ -197,12 +216,22 @@ def main():
     signal.signal(signal.SIGTERM, cleanup)
     signal.signal(signal.SIGINT, cleanup)
 
+    phrases = []
+    for raw in [args.wake_words, *args.wake_word]:
+        for p in str(raw).split(","):
+            p = p.strip()
+            if p and p not in phrases:
+                phrases.append(p)
+    if not phrases:
+        phrases = ["pineapple", "buffy"]
+    args.phrases = phrases
+
     kws_dir = find_kws_dir(args.model_dir)
     kw_file = tempfile.NamedTemporaryFile(
         prefix="voxchat-kws-", suffix=".txt", delete=False
     ).name
     try:
-        build_keywords(kws_dir, args.wake_word, kw_file)
+        build_keywords(kws_dir, phrases, kw_file)
         kws = load_kws(args, kw_file)
         vad = make_vad(args)
     except Exception as e:
