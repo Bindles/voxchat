@@ -1,8 +1,9 @@
 //! VoxChat tray widget: a small, quiet control panel.
 //! Hidden until called (SUPER + ALT + W). Shows one short state line
 //! (listening, transcribing, done, ...) and compact on/off toggles.
-//! Never takes focus; the window rule in ~/.config/hypr/voxchat.lua keeps it
-//! floating, unfocused and not pinned, so games and Freebuff stay on top.
+//! Never keeps focus; the window rule in ~/.config/hypr/voxchat.lua keeps it
+//! floating, unfocused on open and not pinned, and a click hands focus straight
+//! back, so games and Freebuff stay on top.
 //! Talks to the VoxChat daemon over its local Unix socket (std only).
 #![allow(dead_code)]
 
@@ -12,103 +13,7 @@ mod util;
 use eframe::egui;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-/// Run a Hyprland Lua dispatcher (0.57+ Lua config).
-fn hypr(cmd: &str) -> bool {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
-        return false;
-    }
-    Command::new("hyprctl")
-        .args(["dispatch", cmd])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn hypr_ok() -> bool {
-    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-        && Command::new("hyprctl")
-            .arg("version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-}
-
-/// True while the `special:voxchat` scratchpad is open.
-fn hypr_special_open() -> bool {
-    match Command::new("hyprctl").args(["monitors", "-j"]).output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout)
-            .replace(' ', "")
-            .contains("\"name\":\"special:voxchat\""),
-        Err(_) => false,
-    }
-}
-
-/// True when the widget is on the `special:voxchat` scratchpad.
-fn hypr_parked() -> bool {
-    match Command::new("hyprctl").args(["clients", "-j"]).output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).contains("special:voxchat"),
-        Err(_) => false,
-    }
-}
-
-/// Park the widget on a hidden scratchpad workspace until it is called.
-/// Returns true when the move worked.
-fn hypr_park() -> bool {
-    hypr("hl.dsp.window.move({ workspace = \"special:voxchat\", window = \"class:^(voxchat-widget)$\" })");
-    let on = hypr_parked();
-    if on && hypr_special_open() {
-        hypr("hl.dsp.workspace.toggle_special(\"voxchat\")");
-    }
-    on
-}
-
-/// Open or close the widget scratchpad, without touching focus.
-fn hypr_visible(show: bool) {
-    let open = hypr_special_open();
-    if show != open {
-        hypr("hl.dsp.workspace.toggle_special(\"voxchat\")");
-    }
-}
-
-fn json_field(out: &str, key: &str) -> String {
-    let pat = format!("\"{}\":", key);
-    let Some(i) = out.find(&pat) else {
-        return String::new();
-    };
-    let rest = &out[i + pat.len()..];
-    let rest = rest.trim_start();
-    if let Some(q) = rest.strip_prefix('"') {
-        q.split('"').next().unwrap_or("").to_string()
-    } else {
-        rest.split(|c: char| c == ',' || c == '}' || c.is_whitespace())
-            .next()
-            .unwrap_or("")
-            .to_string()
-    }
-}
-
-/// Active window (address, fullscreen state). Empty when unknown.
-fn active_info() -> (String, u32) {
-    match Command::new("hyprctl")
-        .args(["activewindow", "-j"])
-        .output()
-    {
-        Ok(o) => {
-            let out = String::from_utf8_lossy(&o.stdout);
-            let addr = json_field(&out, "address");
-            let fs = json_field(&out, "fullscreen").parse().unwrap_or(0);
-            (addr, fs)
-        }
-        Err(_) => (String::new(), 0),
-    }
-}
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn send_cmd(cmd: &str) -> Option<String> {
     let sock = util::socket_path();
@@ -130,6 +35,132 @@ const GREEN: egui::Color32 = egui::Color32::from_rgb(96, 210, 130);
 const AMBER: egui::Color32 = egui::Color32::from_rgb(255, 176, 64);
 const BLUE: egui::Color32 = egui::Color32::from_rgb(130, 190, 255);
 const OFF_FILL: egui::Color32 = egui::Color32::from_rgb(44, 48, 60);
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// Run a Hyprland Lua dispatcher through the compositor socket (no process).
+fn hypr(cmd: &str) -> bool {
+    util::hypr_dispatch(cmd)
+}
+
+fn hypr_ok() -> bool {
+    util::hypr_ipc("j/monitors").is_some()
+}
+
+/// True while the `special:voxchat` scratchpad is open.
+fn hypr_special_open() -> bool {
+    util::hypr_ipc("j/monitors")
+        .map(|s| s.replace(' ', "").contains("\"name\":\"special:voxchat\""))
+        .unwrap_or(false)
+}
+
+/// True when the widget is on the `special:voxchat` scratchpad.
+fn hypr_parked() -> bool {
+    util::hypr_ipc("j/clients")
+        .map(|s| s.contains("special:voxchat"))
+        .unwrap_or(false)
+}
+
+/// Name of the active workspace on the focused monitor.
+fn hypr_active_ws() -> String {
+    let out = util::hypr_ipc("j/monitors").unwrap_or_default();
+    let Some(i) = out.find("\"activeWorkspace\"") else {
+        return String::new();
+    };
+    let rest = &out[i..];
+    let Some(n) = rest.find("\"name\"") else {
+        return String::new();
+    };
+    let rest = rest[n + 6..].trim_start();
+    let rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+    rest.strip_prefix('"')
+        .and_then(|q| q.split('"').next())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Park the widget on a hidden scratchpad workspace until it is called.
+fn hypr_park() -> bool {
+    hypr("hl.dsp.window.move({ workspace = \"special:voxchat\", window = \"class:^(voxchat-widget)$\" })");
+    let on = hypr_parked();
+    if on && hypr_special_open() {
+        hypr("hl.dsp.workspace.toggle_special(\"voxchat\")");
+    }
+    on
+}
+
+/// Move the widget to the active workspace (visible and clickable), or park it
+/// on the closed scratchpad (hidden). A normal workspace window is needed for
+/// pointer clicks; the widget hands focus back right after a click.
+fn hypr_visible(show: bool) {
+    if show {
+        let ws = hypr_active_ws();
+        if !ws.is_empty() && ws != "special:voxchat" {
+            hypr(&format!(
+                "hl.dsp.window.move({{ workspace = \"{}\", window = \"class:^(voxchat-widget)$\" }})",
+                ws
+            ));
+        }
+        hypr("hl.dsp.window.bring_to_top({ window = \"class:^(voxchat-widget)$\" })");
+    } else {
+        hypr("hl.dsp.window.move({ workspace = \"special:voxchat\", window = \"class:^(voxchat-widget)$\" })");
+        if hypr_special_open() {
+            hypr("hl.dsp.workspace.toggle_special(\"voxchat\")");
+        }
+    }
+}
+
+fn json_field(out: &str, key: &str) -> String {
+    let pat = format!("\"{}\":", key);
+    let Some(i) = out.find(&pat) else {
+        return String::new();
+    };
+    let rest = &out[i + pat.len()..];
+    let rest = rest.trim_start();
+    if let Some(q) = rest.strip_prefix('"') {
+        q.split('"').next().unwrap_or("").to_string()
+    } else {
+        rest.split(|c: char| c == ',' || c == '}' || c.is_whitespace())
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+}
+
+/// Active window (address, fullscreen state, class). Empty when unknown.
+fn active_info() -> (String, u32, String) {
+    let out = match util::hypr_ipc("j/activewindow") {
+        Some(o) => o,
+        None => match std::process::Command::new("hyprctl")
+            .args(["activewindow", "-j"])
+            .output()
+        {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+            Err(_) => return (String::new(), 0, String::new()),
+        },
+    };
+    let addr = json_field(&out, "address");
+    let fs = json_field(&out, "fullscreen").parse().unwrap_or(0);
+    let class = json_field(&out, "class");
+    (addr, fs, class)
+}
+
+/// Give keyboard focus back to the window that was active when the panel opened.
+/// Hyprland focuses a clicked window; clicking a toggle must not keep focus.
+fn focus_back(addr: &str) {
+    if addr.is_empty() || addr == "0x0" {
+        return;
+    }
+    let _ = hypr(&format!(
+        "hl.dsp.focus({{ window = \"address:{}\" }})",
+        addr
+    ));
+}
 
 #[derive(Default, Clone)]
 struct State {
@@ -184,13 +215,14 @@ struct Widget {
     was_transcribing: bool,
     done_until: Option<Instant>,
     sock: Option<UnixListener>,
-    positioned: bool,
     parked: bool,
     use_hypr: bool,
     shown_active: Option<(String, u32)>,
     last_watch: Instant,
     park_tries: u32,
     last_park: Instant,
+    last_state: String,
+    auto_hide_pending: bool,
 }
 
 impl Widget {
@@ -212,13 +244,14 @@ impl Widget {
             was_transcribing: false,
             done_until: None,
             sock,
-            positioned: false,
             parked: false,
             use_hypr: hypr_ok(),
             shown_active: None,
             last_watch: Instant::now(),
             park_tries: 0,
             last_park: Instant::now(),
+            last_state: String::new(),
+            auto_hide_pending: false,
         }
     }
 
@@ -229,26 +262,42 @@ impl Widget {
     }
 
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
-        self.visible = show;
         if show {
-            self.shown_active = Some(active_info());
-            self.position(ctx, true);
+            // Refresh before revealing so the first frame shows the real state.
+            self.st.poll();
+            self.track_activity();
+            self.last_poll = Instant::now();
+        }
+        self.visible = show;
+        self.auto_hide_pending = false;
+        if show {
+            let (addr, fs, _) = active_info();
+            self.shown_active = Some((addr, fs));
+            if !self.use_hypr {
+                self.position(ctx, true);
+            }
         }
         if self.parked && self.use_hypr {
             hypr_visible(show);
+            if show {
+                if let Some((addr, _)) = self.shown_active.clone() {
+                    focus_back(&addr);
+                }
+            }
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(show));
         }
+        ctx.request_repaint();
     }
 
-    /// Put the panel in the top-right corner of the monitor (never over the
-    /// chat input area of a focused window) and do not ask for focus.
+    /// Put the panel in the bottom-right corner on non-Hyprland desktops.
+    /// On Hyprland the window rule sets the position, so there is no jump.
     fn position(&mut self, ctx: &egui::Context, force: bool) {
-        if self.positioned && !force {
+        if !force {
             return;
         }
         let mut screen = egui::vec2(1920.0, 1080.0);
-        let mut win = egui::vec2(280.0, 122.0);
+        let mut win = egui::vec2(280.0, 132.0);
         ctx.input(|i| {
             if let Some(m) = i.viewport().monitor_size {
                 if m.x > 1.0 && m.y > 1.0 {
@@ -261,9 +310,8 @@ impl Widget {
                 }
             }
         });
-        let pos = egui::pos2((screen.x - win.x - 12.0).max(0.0), 12.0);
+        let pos = egui::pos2((screen.x - win.x - 12.0).max(0.0), screen.y - win.y - 40.0);
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-        self.positioned = true;
     }
 
     fn poll_control(&mut self, ctx: &egui::Context) {
@@ -315,6 +363,14 @@ impl Widget {
         }
     }
 
+    fn done_active(&self) -> bool {
+        self.done_until.map(|t| Instant::now() < t).unwrap_or(false)
+    }
+
+    fn busy(&self) -> bool {
+        self.st.listening || self.st.transcribing || self.done_active()
+    }
+
     fn state_line(&self) -> (&'static str, egui::Color32) {
         if !self.st.connected {
             return ("daemon off", DIM);
@@ -325,7 +381,7 @@ impl Widget {
         if self.st.transcribing {
             return ("transcribing", AMBER);
         }
-        if self.done_until.map(|t| Instant::now() < t).unwrap_or(false) {
+        if self.done_active() {
             return ("done", GREEN);
         }
         if self.st.speaking {
@@ -335,14 +391,14 @@ impl Widget {
             return ("muted", DIM);
         }
         if self.st.wake && self.st.wake_state == "waiting" {
-            return ("waiting for wake word", BLUE);
+            return ("waiting", BLUE);
         }
         ("ready", GREEN)
     }
 }
 
 impl eframe::App for Widget {
-    /// Runs even while the window is hidden, so the toggle socket stays live.
+    /// Runs even while the window is parked, so the toggle socket stays live.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.parked {
             if self.use_hypr {
@@ -358,7 +414,8 @@ impl eframe::App for Widget {
                     if hypr_park() {
                         self.parked = true;
                         if self.visible {
-                            self.shown_active = Some(active_info());
+                            let (addr, fs, _) = active_info();
+                            self.shown_active = Some((addr, fs));
                             hypr_visible(true);
                         }
                     }
@@ -371,21 +428,8 @@ impl eframe::App for Widget {
             }
         }
         self.poll_control(ctx);
-        if self.visible && self.last_watch.elapsed() >= Duration::from_millis(500) {
-            self.last_watch = Instant::now();
-            if let Some((shown_addr, shown_fs)) = self.shown_active.clone() {
-                let (addr, fs) = active_info();
-                // Get out of the way when focus moves to another window or a
-                // fullscreen game opens while the panel is up.
-                let moved = !addr.is_empty() && addr != shown_addr;
-                let fullscreened = fs > 0 && shown_fs == 0;
-                if moved || fullscreened {
-                    self.set_visible(ctx, false);
-                }
-            }
-        }
         let every = if self.visible {
-            Duration::from_millis(250)
+            Duration::from_millis(30)
         } else {
             Duration::from_millis(500)
         };
@@ -394,16 +438,47 @@ impl eframe::App for Widget {
             self.track_activity();
             self.last_poll = Instant::now();
         }
-        if self.visible {
-            self.position(ctx, false);
+        if self.visible && self.last_watch.elapsed() >= Duration::from_millis(400) {
+            self.last_watch = Instant::now();
+            if let Some((shown_addr, shown_fs)) = self.shown_active.clone() {
+                let (addr, fs, class) = active_info();
+                if class == "voxchat-widget" {
+                    // A click briefly focuses the panel so the pointer reaches it.
+                    // Hand focus straight back and never treat that as leaving.
+                    focus_back(&shown_addr);
+                } else {
+                    // Get out of the way when focus moves to another window or a
+                    // fullscreen game opens while the panel is up. Never hide while
+                    // a dictation is listening, transcribing or showing "done".
+                    let moved = !addr.is_empty() && addr != shown_addr;
+                    let fullscreened = fs > 0 && shown_fs == 0;
+                    if moved || fullscreened {
+                        if self.busy() {
+                            self.auto_hide_pending = true;
+                        } else {
+                            self.set_visible(ctx, false);
+                        }
+                    }
+                }
+            }
         }
-        ctx.request_repaint_after(Duration::from_millis(if self.visible { 250 } else { 400 }));
+        if self.auto_hide_pending && self.visible && !self.busy() {
+            self.set_visible(ctx, false);
+        }
+        ctx.request_repaint_after(Duration::from_millis(if self.visible { 30 } else { 500 }));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !self.visible {
             return;
+        }
+        // Hyprland focuses a window on pointer press. Restore the previous window
+        // at once so a toggle click never leaves the panel holding focus.
+        if ui.input(|i| i.pointer.any_pressed()) {
+            if let Some((addr, _)) = self.shown_active.clone() {
+                focus_back(&addr);
+            }
         }
         if self
             .done_until
@@ -414,6 +489,10 @@ impl eframe::App for Widget {
         }
 
         let (state_txt, state_col) = self.state_line();
+        if state_txt != self.last_state {
+            self.last_state = state_txt.to_string();
+            eprintln!("widget state {} at {}", state_txt, now_ms());
+        }
         let st = self.st.clone();
         let mut dismiss = false;
         let mut start_daemon = false;
@@ -422,22 +501,22 @@ impl eframe::App for Widget {
 
         egui::Frame::new()
             .fill(BG)
-            .inner_margin(egui::Margin::symmetric(10, 8))
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.set_min_width(260.0);
+                ui.set_min_width(256.0);
                 // Header: title, state dot + one short state line, close button.
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("VoxChat")
                             .strong()
-                            .size(13.0)
+                            .size(12.5)
                             .color(DIM),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let close = ui.add(
-                            egui::Button::new(egui::RichText::new("×").size(15.0).color(DIM))
+                            egui::Button::new(egui::RichText::new("×").size(16.0).color(DIM))
                                 .fill(egui::Color32::TRANSPARENT)
-                                .min_size(egui::vec2(20.0, 18.0)),
+                                .min_size(egui::vec2(24.0, 24.0)),
                         );
                         if close.clicked() {
                             dismiss = true;
@@ -445,7 +524,7 @@ impl eframe::App for Widget {
                         ui.add_space(2.0);
                         ui.label(
                             egui::RichText::new(state_txt)
-                                .size(13.0)
+                                .size(13.5)
                                 .strong()
                                 .color(state_col),
                         );
@@ -465,8 +544,8 @@ impl eframe::App for Widget {
                         );
                         if ui
                             .add(
-                                egui::Button::new(egui::RichText::new("Start").size(12.0))
-                                    .min_size(egui::vec2(56.0, 24.0)),
+                                egui::Button::new(egui::RichText::new("Start").size(12.5))
+                                    .min_size(egui::vec2(64.0, 30.0)),
                             )
                             .clicked()
                         {
@@ -476,8 +555,8 @@ impl eframe::App for Widget {
                     return;
                 }
 
-                // Compact 2 x 2 toggles.
-                let gap = 6.0;
+                // Compact 2 x 2 toggles with comfortable 30 px hit areas.
+                let gap = 8.0;
                 let btn_w = (ui.available_width() - gap) / 2.0;
                 let toggle = |ui: &mut egui::Ui,
                               label: &str,
@@ -487,10 +566,10 @@ impl eframe::App for Widget {
                               act: &mut Option<&'static str>| {
                     let text = format!("{}: {}", label, if on { "ON" } else { "OFF" });
                     let btn = egui::Button::new(
-                        egui::RichText::new(text).size(12.0).strong().color(TEXT),
+                        egui::RichText::new(text).size(12.5).strong().color(TEXT),
                     )
                     .fill(if on { on_col } else { OFF_FILL })
-                    .min_size(egui::vec2(btn_w, 26.0));
+                    .min_size(egui::vec2(btn_w, 30.0));
                     if ui.add(btn).clicked() {
                         *act = Some(cmd);
                     }
@@ -517,7 +596,7 @@ impl eframe::App for Widget {
                     );
                     pending = a1.or(a2);
                 });
-                ui.add_space(gap);
+                ui.add_space(7.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     let mut a1 = None;
@@ -545,7 +624,7 @@ impl eframe::App for Widget {
                 if st.game {
                     ui.add_space(2.0);
                     ui.label(
-                        egui::RichText::new("PTT off - double-tap Caps Lock to leave")
+                        egui::RichText::new("PTT off - click Game to leave")
                             .size(10.5)
                             .color(egui::Color32::from_rgb(255, 190, 120)),
                     );
@@ -556,6 +635,7 @@ impl eframe::App for Widget {
             self.act(cmd);
         }
         if dismiss {
+            // Hiding never cancels a recording or transcription.
             self.set_visible(&ctx, false);
             return;
         }
@@ -575,9 +655,9 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("VoxChat")
             .with_app_id("voxchat-widget")
-            .with_inner_size([280.0, 122.0])
-            .with_min_inner_size([280.0, 122.0])
-            .with_position([1628.0, 12.0])
+            .with_inner_size([280.0, 132.0])
+            .with_min_inner_size([280.0, 132.0])
+            .with_position([1628.0, 908.0])
             .with_resizable(false)
             .with_decorations(false)
             .with_taskbar(false)

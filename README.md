@@ -11,7 +11,7 @@ Everything runs on this machine. No cloud. No accounts. No wrappers.
 
 | Part | Choice | Why |
 | --- | --- | --- |
-| Core | One small Rust binary (`voxchat`, std only, ~3 MB RAM idle) | Fast start, low idle use |
+| Core | One small Rust binary (`voxchat`, std only, ~3 MB RAM idle), warm recorder pre-started at daemon launch | Fast start, low idle use |
 | Speech-to-text | whisper.cpp server, Vulkan GPU build, `ggml-small.en-q5_1` | RTX 3060 Vulkan: ~110 ms per 6.5 s clip |
 | Noise gate | Silero VAD (`ggml-silero-v5.1.2.bin`) | Silence/noise gives no text instead of hallucinated words |
 | Voice out | Kokoro-82M (`kokoro-onnx` + ONNX Runtime on the RTX 3060, voice `af_heart`) + `paplay`; Piper as fallback | Natural warm voice, about 0.1-0.25 s to first audio on GPU |
@@ -59,32 +59,55 @@ Logs: `~/.local/state/voxchat/voxchat.log` and `whisper-server.log`.
 
 ## VoxChat widget (auto-read + auto-send + game mode + wake mode)
 
-`voxchat widget` toggles a small dark panel (280 x 122). It starts hidden on
-a closed Hyprland scratchpad workspace (`special:voxchat`) and appears in the
-top-right corner only when called with `SUPER + ALT + W` (or the desktop entry
+`voxchat widget` toggles a small dark panel (280 x 132). It starts visually
+hidden on a closed Hyprland scratchpad workspace (`special:voxchat`) and opens
+in the bottom-right corner, clear of the chat input and top-right
+notifications, only when called with `SUPER + ALT + W` (or the desktop entry
 **VoxChat Widget**). It also starts hidden with Hyprland
 (`o.launch_on_start("voxchat widget --hidden")`).
 
 The window rule in `~/.config/hypr/voxchat.lua` keeps it floating, unfocused
-(`no_focus`) and **not pinned**, so it never steals focus or sits on top of a
-game or the Freebuff window unless you call it. It hides again when you close
-it with the `×` button, press `SUPER + ALT + W`, switch to another window, or
-open a fullscreen game.
+on open (`no_initial_focus`) and **not pinned**, with no titlebar. A click on a
+toggle focuses the panel only for that instant; the widget hands focus straight
+back to the window that was active (Freebuff stays focused). It hides again
+when you close it with the `×` button, press `SUPER + ALT + W`, switch to
+another window, or open a fullscreen game. Auto-hide waits while a dictation
+is listening, transcribing or showing `done`; `×` never cancels a recording or
+a running transcription.
 
 What it shows:
 
 - Header: `VoxChat`, one short state line with a dot (`listening`,
-  `transcribing`, `done`, `ready`, `speaking`, `muted`, `waiting for wake
-  word`, or `daemon off`), and a `×` close button.
-- Compact 2 x 2 toggles: **Auto-read: ON/OFF**, **Auto-send: ON/OFF**, **Game:
-  ON/OFF** and **Wake: ON/OFF**. Each command is the same as before.
-- A small hint under the toggles when game mode is on: `PTT off - double-tap
-  Caps Lock to leave`.
+  `transcribing`, `done`, `ready`, `speaking`, `muted`, `waiting`, or
+  `daemon off`), and a `×` close button.
+- Four toggles with 30 px hit areas: **Auto-read: ON/OFF**, **Auto-send:
+  ON/OFF**, **Game: ON/OFF** and **Wake: ON/OFF**. Each command is the same as
+  before.
+- A small hint under the toggles when game mode is on: `PTT off - click Game
+  to leave`.
 
 If the daemon is off, the widget shows `Daemon is not running.` with a
-**Start** button. The widget polls the daemon 4 times a second while visible
-and only repaints when needed; `voxchat widget` toggles it through a local
-control socket in `~/.local/run/voxchat/widget.sock`.
+**Start** button. The widget polls the daemon every 30 ms while visible (500 ms
+hidden) over its local socket, updates the state line directly and uses
+Hyprland IPC without spawning `hyprctl`; `voxchat widget` toggles it through a
+local control socket in `~/.local/run/voxchat/widget.sock`.
+
+Measured on this PC (same 30 ms poll, real desktop):
+
+- Pressing PTT to the panel showing `listening`: median **17 ms** (mean 17 ms,
+  max 28 ms), down from median 96 ms (mean 103 ms, max 211 ms).
+- Release to the text landing (fake `wtype`, 1.65 s clip): median **230 ms**
+  (before 233 ms). Whisper inference is about 185-315 ms of that and varies
+  per run; the fixed path around it got shorter: audio stop handling 0.7 ms ->
+  0.3 ms, injection 4 ms -> 2 ms, and the microphone is already open so
+  capture starts at once instead of after the 149 ms `pw-record` start.
+
+Speed notes: the daemon pre-warms its recorder at startup, so push-to-talk
+only marks the buffer start and release copies it without killing or waiting
+for a process. The whisper request skips the old pre-flight `/` check, the
+vocabulary prompt is cached by file size/mtime, clipboard and selection are
+read in parallel with transcription, and Hyprland focus/active-window calls go
+through the compositor socket instead of `hyprctl`.
 
 ## Caps Lock mic key and game mode
 

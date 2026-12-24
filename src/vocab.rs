@@ -129,7 +129,10 @@ const MAX_STORED: usize = 400;
 const MAX_SEEN: usize = 1000;
 
 fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn seed_path() -> std::path::PathBuf {
@@ -195,13 +198,21 @@ fn load_learned() -> Vec<Entry> {
         let (Some(c), Some(t), Some(w)) = (it.next(), it.next(), it.next()) else {
             continue;
         };
-        let Ok(count) = c.trim().parse::<u32>() else { continue };
-        let Ok(last) = t.trim().parse::<u64>() else { continue };
+        let Ok(count) = c.trim().parse::<u32>() else {
+            continue;
+        };
+        let Ok(last) = t.trim().parse::<u64>() else {
+            continue;
+        };
         let w = w.trim();
         if w.is_empty() {
             continue;
         }
-        out.push(Entry { word: w.to_string(), count: count.max(1), last });
+        out.push(Entry {
+            word: w.to_string(),
+            count: count.max(1),
+            last,
+        });
     }
     out
 }
@@ -214,7 +225,9 @@ fn save_learned(list: &mut Vec<Entry>) {
     }
     list.sort_by(|a, b| a.word.to_lowercase().cmp(&b.word.to_lowercase()));
     util::ensure_dir(&util::state_dir());
-    let mut text = String::from("# count\tlast_seen\tword (managed by voxchat; `voxchat vocab clear` resets it)\n");
+    let mut text = String::from(
+        "# count\tlast_seen\tword (managed by voxchat; `voxchat vocab clear` resets it)\n",
+    );
     for e in list.iter() {
         text.push_str(&format!("{}\t{}\t{}\n", e.count, e.last, e.word));
     }
@@ -225,6 +238,22 @@ fn word_limit(cfg: &Config) -> usize {
     cfg.vocab_max_words.clamp(10, 200)
 }
 
+static PROMPT_CACHE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn file_sig(p: &std::path::Path) -> (u64, u64) {
+    fs::metadata(p)
+        .map(|m| {
+            let ms = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            (m.len(), ms)
+        })
+        .unwrap_or((0, 0))
+}
+
 /// Build the whisper hint from seed words + learned words, de-duplicated and
 /// capped. Returns an empty string when vocabulary learning is off.
 pub fn build_prompt(cfg: &Config) -> String {
@@ -232,6 +261,29 @@ pub fn build_prompt(cfg: &Config) -> String {
         return String::new();
     }
     let max = word_limit(cfg);
+    // Cache the prompt; it only changes when the vocab files change.
+    let key = format!(
+        "{}|{:?}|{:?}",
+        max,
+        file_sig(&seed_path()),
+        file_sig(&learned_path())
+    );
+    if let Some((k, v)) = PROMPT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        if *k == key {
+            return v.clone();
+        }
+    }
+    let prompt = build_prompt_uncached(cfg, max);
+    *PROMPT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, prompt.clone()));
+    prompt
+}
+
+fn build_prompt_uncached(cfg: &Config, max: usize) -> String {
+    let _ = cfg;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
     let mut words = 0usize;
@@ -314,7 +366,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
     for i in 1..=a.len() {
         cur[0] = i;
         for j in 1..=b.len() {
-            let cost = if a[i - 1].eq_ignore_ascii_case(&b[j - 1]) { 0 } else { 1 };
+            let cost = if a[i - 1].eq_ignore_ascii_case(&b[j - 1]) {
+                0
+            } else {
+                1
+            };
             cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
         }
         std::mem::swap(&mut prev, &mut cur);
@@ -337,7 +393,33 @@ fn near_known(word: &str, known: &[String]) -> bool {
 }
 
 fn clean_token(raw: &str) -> Option<String> {
-    let t = raw.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '’' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '*' | '`' | '|' | '=' | '“' | '”'));
+    let t = raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '"'
+                | '\''
+                | '’'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '*'
+                | '`'
+                | '|'
+                | '='
+                | '“'
+                | '”'
+        )
+    });
     if t.len() < 3 || t.len() > 28 {
         return None;
     }
@@ -366,9 +448,30 @@ fn clean_token(raw: &str) -> Option<String> {
 }
 
 fn split_tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '!' | '?' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '|' | '`' | '*' | '='))
-        .filter_map(clean_token)
-        .collect()
+    text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';'
+                    | '!'
+                    | '?'
+                    | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '`'
+                    | '*'
+                    | '='
+            )
+    })
+    .filter_map(clean_token)
+    .collect()
 }
 
 /// Add (or boost) one word in the learned store. Returns true when it is new.
@@ -396,7 +499,11 @@ pub fn add_learned(word: &str, weight: u32) -> bool {
         save_learned(&mut list);
         return false;
     }
-    list.push(Entry { word: w.to_string(), count: weight.max(1).min(50), last: now });
+    list.push(Entry {
+        word: w.to_string(),
+        count: weight.max(1).min(50),
+        last: now,
+    });
     save_learned(&mut list);
     true
 }
@@ -422,7 +529,11 @@ pub fn learn_from_texts(texts: &[String]) -> Vec<String> {
         // tool names, or a capitalized word that shows up more than once.
         // Plain lowercase words are skipped: they are usually typos or prose.
         let strong = is_strong(&word);
-        let capitalized = word.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+        let capitalized = word
+            .chars()
+            .next()
+            .map(|c| c.is_uppercase())
+            .unwrap_or(false);
         let accept = strong || (capitalized && n >= 2);
         if !accept {
             continue;
@@ -439,7 +550,10 @@ pub fn learn_from_texts(texts: &[String]) -> Vec<String> {
 /// Learn from a correction: the words in `observed` (what Nick selected or
 /// copied after a dictation) that were not in the injected text.
 pub fn learn_from_correction(injected: &str, observed: &[String]) -> Vec<String> {
-    let known: HashSet<String> = split_tokens(injected).iter().map(|t| t.to_lowercase()).collect();
+    let known: HashSet<String> = split_tokens(injected)
+        .iter()
+        .map(|t| t.to_lowercase())
+        .collect();
     let mut added = Vec::new();
     for obs in observed {
         for tok in split_tokens(obs) {
@@ -459,7 +573,12 @@ pub fn learn_from_correction(injected: &str, observed: &[String]) -> Vec<String>
 
 fn load_seen() -> Vec<String> {
     fs::read_to_string(seen_path())
-        .map(|t| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .map(|t| {
+            t.lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -485,7 +604,10 @@ pub fn learn_from_freebuff(cfg: &Config) -> Result<Vec<String>, String> {
     if !out.status.success() {
         return Err(format!(
             "texts helper failed: {}",
-            String::from_utf8_lossy(&out.stderr).chars().take(160).collect::<String>()
+            String::from_utf8_lossy(&out.stderr)
+                .chars()
+                .take(160)
+                .collect::<String>()
         ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -494,9 +616,13 @@ pub fn learn_from_freebuff(cfg: &Config) -> Result<Vec<String>, String> {
     let mut fresh: Vec<String> = Vec::new();
     let mut new_ids: Vec<String> = Vec::new();
     for line in stdout.lines() {
-        let Some(rest) = line.strip_prefix("FBTEXT ") else { continue };
+        let Some(rest) = line.strip_prefix("FBTEXT ") else {
+            continue;
+        };
         let mut it = rest.splitn(3, ' ');
-        let (Some(id), Some(_ms), Some(b64)) = (it.next(), it.next(), it.next()) else { continue };
+        let (Some(id), Some(_ms), Some(b64)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
         if seen_set.contains(id) {
             continue;
         }
@@ -523,7 +649,11 @@ pub fn show(cfg: &Config) {
     let total = prompt.split_whitespace().count();
     println!("# vocabulary file: {}", seed_path().display());
     println!("# learned store:   {}", learned_path().display());
-    println!("# hint words:      {} (cap {} words)", total, word_limit(cfg));
+    println!(
+        "# hint words:      {} (cap {} words)",
+        total,
+        word_limit(cfg)
+    );
     if prompt.is_empty() {
         println!("# hint: (empty)");
     } else {
@@ -550,5 +680,12 @@ pub fn clear(all: bool) {
     if all {
         init_seed(true);
     }
-    println!("cleared {}", if all { "learned words and reset vocab.txt" } else { "learned words" });
+    println!(
+        "cleared {}",
+        if all {
+            "learned words and reset vocab.txt"
+        } else {
+            "learned words"
+        }
+    );
 }

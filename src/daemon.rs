@@ -26,7 +26,7 @@ struct SpeakJob {
 
 struct Core {
     cfg: Config,
-    recording: Option<audio::Recording>,
+    recording: Option<Instant>,
     rec_id: u64,
     muted: bool,
     autoread: bool,
@@ -139,6 +139,9 @@ pub fn run(cfg: Config) {
         cfg.model.display()
     ));
 
+    // Connect the audio stream now so push-to-talk does not spawn a recorder
+    // in the key path.
+    audio::prewarm(&cfg);
     let core = Arc::new(Mutex::new(Core::new(cfg)));
     let (dict_tx, dict_rx) = mpsc::channel::<DictJob>();
     let (tts_tx, tts_rx) = mpsc::channel::<SpeakJob>();
@@ -218,9 +221,10 @@ pub fn run(cfg: Config) {
         let _ = ch.kill();
         let _ = ch.wait();
     }
-    if let Some(rec) = c.recording.take() {
-        let _ = rec.stop();
+    if c.recording.take().is_some() {
+        audio::record_cancel();
     }
+    audio::stop_warm();
     c.slot.kill();
     if let Some(mut ch) = c.whisper_child.take() {
         let _ = ch.kill();
@@ -341,18 +345,17 @@ fn handle_command(
             _ => ("usage: ptt down|up|toggle".into(), false),
         },
         "cancel" => {
-            let rec = {
+            let had = {
                 let mut c = lock(core);
                 c.rec_id += 1;
-                c.recording.take()
+                c.recording.take().is_some()
             };
-            match rec {
-                Some(r) => {
-                    let _ = r.stop();
-                    util::log("recording cancelled");
-                    ("cancelled".into(), false)
-                }
-                None => ("nothing to cancel".into(), false),
+            if had {
+                audio::record_cancel();
+                util::log("recording cancelled");
+                ("cancelled".into(), false)
+            } else {
+                ("nothing to cancel".into(), false)
             }
         }
         "type" | "inject" => {
@@ -442,6 +445,10 @@ fn handle_command(
                     stop_wake(core);
                 }
             }
+            {
+                let cfg2 = lock(core).cfg.clone();
+                thread::spawn(move || audio::prewarm(&cfg2));
+            }
             util::log("config reloaded");
             ("reloaded".into(), false)
         }
@@ -483,12 +490,12 @@ fn ptt_down(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
             "ptt down: double-tap -> game mode {}",
             if on { "on" } else { "off" }
         ));
-        let rec = {
+        let had = {
             let mut c = lock(core);
-            c.recording.take()
+            c.recording.take().is_some()
         };
-        if let Some(r) = rec {
-            let _ = r.stop();
+        if had {
+            audio::record_cancel();
         }
         return set_game_mode(core, on);
     }
@@ -537,13 +544,13 @@ fn ptt_up(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
         return "game mode (Caps Lock PTT off)".into();
     }
     if release_double {
-        let rec = {
+        let had = {
             let mut c = lock(core);
             c.last_tap_up = None;
-            c.recording.take()
+            c.recording.take().is_some()
         };
-        if let Some(r) = rec {
-            let _ = r.stop();
+        if had {
+            audio::record_cancel();
         }
         util::log(&format!(
             "ptt up: dur={}ms double-tap -> game mode on",
@@ -553,12 +560,12 @@ fn ptt_up(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
     }
     if is_short {
         // Single quick tap: no dictation. Remember it to spot a double-tap.
-        let rec = {
+        let had = {
             let mut c = lock(core);
-            c.recording.take()
+            c.recording.take().is_some()
         };
-        if let Some(r) = rec {
-            let _ = r.stop();
+        if had {
+            audio::record_cancel();
         }
         lock(core).last_tap_up = Some(now);
         util::log(&format!("ptt up: dur={}ms tap (ignored)", dur_ms));
@@ -577,8 +584,8 @@ fn set_game_mode(core: &Arc<Mutex<Core>>, on: bool) -> String {
         c.last_tap_up = None;
         c.tap_down = None;
         if on {
-            if let Some(rec) = c.recording.take() {
-                let _ = rec.stop();
+            if c.recording.take().is_some() {
+                audio::record_cancel();
             }
         }
         c.cfg.game_mode = on;
@@ -1106,9 +1113,9 @@ fn start_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String
         return "already recording".into();
     }
     let cfg = c.cfg.clone();
-    match audio::start(&cfg) {
-        Ok(rec) => {
-            c.recording = Some(rec);
+    match audio::record_start(&cfg) {
+        Ok(started) => {
+            c.recording = Some(started);
             c.rec_id += 1;
             let id = c.rec_id;
             let max = cfg.max_record_secs.max(5);
@@ -1139,15 +1146,15 @@ fn start_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String
 }
 
 fn finish_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
-    let (rec, cfg) = {
+    let (started, cfg) = {
         let mut c = lock(core);
         (c.recording.take(), c.cfg.clone())
     };
-    let Some(rec) = rec else {
+    let Some(started) = started else {
         return "not recording".into();
     };
-    let dur = rec.started.elapsed();
-    let pcm = rec.stop();
+    let dur = started.elapsed();
+    let pcm = audio::record_stop();
     if dur < Duration::from_millis(250) || pcm.len() < 3200 {
         util::log(&format!("recording too short ({} ms)", dur.as_millis()));
         return "too short".into();
@@ -1168,8 +1175,11 @@ fn finish_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> Strin
 
 fn transcribe(core: &Arc<Mutex<Core>>, cfg: &Config, wav: &[u8]) -> Result<String, String> {
     if cfg.use_server {
-        if !stt::server_ready(cfg) {
-            let started = {
+        // Try the warm server first: no health-check round trip in the key path.
+        match stt::transcribe_server(cfg, wav) {
+            Ok(t) => return Ok(t),
+            Err(e) => {
+                util::log(&format!("whisper-server inference failed: {}", e));
                 let mut c = lock(core);
                 let dead = match c.whisper_child.as_mut() {
                     Some(ch) => matches!(ch.try_wait(), Ok(Some(_))),
@@ -1181,24 +1191,17 @@ fn transcribe(core: &Arc<Mutex<Core>>, cfg: &Config, wav: &[u8]) -> Result<Strin
                         Ok(ch) => {
                             util::log(&format!("whisper-server restarted pid={}", ch.id()));
                             c.whisper_child = Some(ch);
-                            true
                         }
-                        Err(e) => {
-                            util::log(&format!("whisper-server restart failed: {}", e));
-                            false
-                        }
+                        Err(e) => util::log(&format!("whisper-server restart failed: {}", e)),
                     }
-                } else {
-                    false
                 }
-            };
-            let _ = started;
-            stt::wait_ready(cfg, 12);
-        }
-        if stt::server_ready(cfg) {
-            match stt::transcribe_server(cfg, wav) {
-                Ok(t) => return Ok(t),
-                Err(e) => util::log(&format!("whisper-server inference failed: {}", e)),
+                drop(c);
+                if stt::wait_ready(cfg, 12) {
+                    match stt::transcribe_server(cfg, wav) {
+                        Ok(t) => return Ok(t),
+                        Err(e) => util::log(&format!("whisper-server inference failed: {}", e)),
+                    }
+                }
             }
         }
     }
@@ -1213,6 +1216,18 @@ fn dict_worker(core: Arc<Mutex<Core>>, rx: Receiver<DictJob>) {
     while let Ok(job) = rx.recv() {
         lock(&core).dict_busy += 1;
         let cfg = lock(&core).cfg.clone();
+        // Snapshot clipboard/selection in parallel with transcription so the
+        // two wl-paste calls never add latency after the text is ready.
+        let snap_clip = if cfg.learn {
+            Some(thread::spawn(inject::read_clipboard))
+        } else {
+            None
+        };
+        let snap_prim = if cfg.learn {
+            Some(thread::spawn(inject::read_selection))
+        } else {
+            None
+        };
         let t0 = Instant::now();
         let res = transcribe(&core, &cfg, &job.wav);
         let stt_ms = t0.elapsed().as_millis();
@@ -1231,13 +1246,10 @@ fn dict_worker(core: Arc<Mutex<Core>>, rx: Receiver<DictJob>) {
                     continue;
                 }
                 let t1 = Instant::now();
-                // Snapshot the clipboard and selection so a fix made right
-                // after this dictation can be told apart from old content.
-                let (base_clip, base_prim) = if cfg.learn {
-                    (inject::read_clipboard(), inject::read_selection())
-                } else {
-                    (String::new(), String::new())
-                };
+                let (base_clip, base_prim) = (
+                    snap_clip.and_then(|h| h.join().ok()).unwrap_or_default(),
+                    snap_prim.and_then(|h| h.join().ok()).unwrap_or_default(),
+                );
                 match inject_and_maybe_send(&cfg, &text, "dictation") {
                     Ok((mode, sent)) => {
                         let inj_ms = t1.elapsed().as_millis();

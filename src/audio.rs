@@ -3,30 +3,52 @@ use crate::util;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-pub struct Recording {
-    pub child: Child,
-    pub reader: Option<thread::JoinHandle<Vec<u8>>>,
-    pub started: Instant,
+/// One warm recorder process: `pw-record`/`parec` runs from daemon startup and
+/// keeps the PipeWire stream connected, so push-to-talk only marks a position
+/// in the buffer instead of spawning a process in the key path.
+struct WarmBuf {
+    data: Vec<u8>,
+    start: Option<usize>,
 }
 
-/// Start recording from the configured (or default) PulseAudio/PipeWire source.
-/// Audio is raw signed 16-bit little-endian mono PCM at cfg.rate.
-pub fn start(cfg: &Config) -> Result<Recording, String> {
-    let rec_bin = if util::which("pw-record").is_some() {
-        "pw-record"
-    } else if util::which("parec").is_some() {
-        "parec"
-    } else {
-        return Err("no recorder found: install pipewire (pw-record) or pulseaudio (parec)".into());
-    };
+struct Warm {
+    key: String,
+    buf: Arc<Mutex<WarmBuf>>,
+    child: Child,
+    reader: Option<JoinHandle<()>>,
+}
 
-    let mut cmd = Command::new(rec_bin);
-    if rec_bin == "pw-record" {
-        // --raw is required when writing to stdout ("-"). Without it pw-record
-        // writes a wrapped/corrupt stream that whisper's VAD rejects as silence.
+static WARM: Mutex<Option<Warm>> = Mutex::new(None);
+
+fn lock_warm() -> std::sync::MutexGuard<'static, Option<Warm>> {
+    WARM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn recorder_bin() -> Result<std::path::PathBuf, String> {
+    if let Some(p) = util::which("pw-record") {
+        Ok(p)
+    } else if let Some(p) = util::which("parec") {
+        Ok(p)
+    } else {
+        Err("no recorder found: install pipewire (pw-record) or pulseaudio (parec)".into())
+    }
+}
+
+fn warm_key(bin: &std::path::Path, cfg: &Config) -> String {
+    format!("{}|{}|{}", bin.display(), cfg.rate, cfg.source)
+}
+
+fn spawn_warm(bin: &std::path::Path, cfg: &Config) -> Result<Warm, String> {
+    let name = bin
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "pw-record".into());
+    let is_pw = name == "pw-record";
+    let mut cmd = Command::new(bin);
+    if is_pw {
         cmd.args([
             "--raw",
             "--rate",
@@ -58,37 +80,126 @@ pub fn start(cfg: &Config) -> Result<Recording, String> {
         .stderr(Stdio::null())
         .stdin(Stdio::null())
         .spawn()
-        .map_err(|e| format!("cannot start {}: {}", rec_bin, e))?;
-
+        .map_err(|e| format!("cannot start {}: {}", name, e))?;
     let mut stdout = child.stdout.take().ok_or("recorder has no stdout")?;
+    let buf = Arc::new(Mutex::new(WarmBuf {
+        data: Vec::with_capacity(16000 * 2 * 8),
+        start: None,
+    }));
+    let buf2 = buf.clone();
     let reader = thread::spawn(move || {
-        let mut buf = Vec::with_capacity(16000 * 2 * 8);
-        let mut chunk = [0u8; 8192];
+        let mut chunk = [0u8; 16384];
         loop {
             match stdout.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    let mut b = buf2.lock().unwrap_or_else(|e| e.into_inner());
+                    if b.start.is_some() {
+                        b.data.extend_from_slice(&chunk[..n]);
+                    }
+                }
             }
         }
-        buf
     });
-
-    Ok(Recording {
+    Ok(Warm {
+        key: warm_key(bin, cfg),
+        buf,
         child,
         reader: Some(reader),
-        started: Instant::now(),
     })
 }
 
-impl Recording {
-    /// Stop the recorder and return raw PCM bytes.
-    pub fn stop(mut self) -> Vec<u8> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        match self.reader.take() {
-            Some(h) => h.join().unwrap_or_default(),
-            None => Vec::new(),
+fn drop_warm(warm: Warm) {
+    let mut warm = warm;
+    let _ = warm.child.kill();
+    let _ = warm.child.wait();
+    if let Some(h) = warm.reader.take() {
+        let _ = h.join();
+    }
+}
+
+/// Start the recorder at daemon startup so the audio stream is already
+/// connected before the first push-to-talk press. Safe to call repeatedly.
+pub fn prewarm(cfg: &Config) {
+    let Ok(bin) = recorder_bin() else { return };
+    let key = warm_key(&bin, cfg);
+    let mut guard = lock_warm();
+    if let Some(w) = guard.as_ref() {
+        if w.key == key {
+            return;
         }
+    }
+    if let Some(old) = guard.take() {
+        drop_warm(old);
+    }
+    match spawn_warm(&bin, cfg) {
+        Ok(w) => *guard = Some(w),
+        Err(e) => util::log(&format!("audio warm-up failed: {}", e)),
+    }
+}
+
+fn ensure_warm(cfg: &Config) -> Result<(), String> {
+    let bin = recorder_bin()?;
+    let key = warm_key(&bin, cfg);
+    let mut guard = lock_warm();
+    let replace = match guard.as_mut() {
+        Some(w) => w.key != key || matches!(w.child.try_wait(), Ok(Some(_))),
+        None => true,
+    };
+    if replace {
+        if let Some(old) = guard.take() {
+            drop_warm(old);
+        }
+        let w = spawn_warm(&bin, cfg)?;
+        *guard = Some(w);
+    }
+    Ok(())
+}
+
+/// Begin a recording. Returns the start instant; any earlier idle audio is
+/// dropped. The warm recorder keeps running after stop/cancel.
+pub fn record_start(cfg: &Config) -> Result<Instant, String> {
+    ensure_warm(cfg)?;
+    let started = Instant::now();
+    let guard = lock_warm();
+    if let Some(w) = guard.as_ref() {
+        let mut b = w.buf.lock().unwrap_or_else(|e| e.into_inner());
+        b.data.clear();
+        b.start = Some(0);
+    }
+    Ok(started)
+}
+
+/// Take the audio recorded since `record_start` and clear the buffer.
+pub fn record_stop() -> Vec<u8> {
+    let guard = lock_warm();
+    let Some(w) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let mut b = w.buf.lock().unwrap_or_else(|e| e.into_inner());
+    let out = match b.start.take() {
+        Some(i) if i <= b.data.len() => b.data[i..].to_vec(),
+        _ => Vec::new(),
+    };
+    b.data.clear();
+    out
+}
+
+/// Drop the current recording without transcribing.
+pub fn record_cancel() {
+    let guard = lock_warm();
+    if let Some(w) = guard.as_ref() {
+        let mut b = w.buf.lock().unwrap_or_else(|e| e.into_inner());
+        b.start = None;
+        b.data.clear();
+    }
+}
+
+/// Stop the warm recorder (daemon shutdown).
+pub fn stop_warm() {
+    let mut guard = lock_warm();
+    if let Some(w) = guard.take() {
+        drop_warm(w);
     }
 }
 

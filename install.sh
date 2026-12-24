@@ -176,10 +176,12 @@ o.bind("SUPER + ALT + G", "VoxChat: toggle game mode", vox .. " game toggle")
 -- Toggle wake-word mode (off by default; phrases in config wake_words).
 o.bind("SUPER + ALT + Z", "VoxChat: toggle wake mode", vox .. " wake toggle")
 
--- Keep the widget small, floating, top-right and never focused. It is not
--- pinned, so games and Freebuff stay on top until you call it (SUPER + ALT + W).
-o.window({ class = "^(voxchat-widget)$" }, { float = true, no_focus = true, no_anim = true, move = "monitor_w-window_w-12 monitor_h-window_h-40" })
--- No Omarchy/hyprbars titlebar: the panel is only 122 px tall.
+-- Keep the widget small, floating, bottom-right and unfocused on open. It is
+-- not pinned, so games and Freebuff stay on top until you call it
+-- (SUPER + ALT + W). Clicks are handed back to the previous window by the
+-- widget itself, so toggles still work without keeping focus.
+o.window({ class = "^(voxchat-widget)$" }, { float = true, no_initial_focus = true, no_anim = true, move = "monitor_w-window_w-12 monitor_h-window_h-40" })
+-- No Omarchy/hyprbars titlebar: the panel is only 132 px tall.
 hl.window_rule({ name = "voxchat-widget-no-bar", match = { class = "^(voxchat-widget)$" }, ["hyprbars:no_bar"] = true })
 LUA
 # Caps Lock must not act as a caps modifier. Set xkb option caps:none once.
