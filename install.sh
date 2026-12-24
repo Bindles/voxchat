@@ -176,8 +176,11 @@ o.bind("SUPER + ALT + G", "VoxChat: toggle game mode", vox .. " game toggle")
 -- Toggle wake-word mode (off by default; phrases in config wake_words).
 o.bind("SUPER + ALT + Z", "VoxChat: toggle wake mode", vox .. " wake toggle")
 
--- Keep the widget small, floating and pinned above other windows.
-o.window({ class = "^(voxchat-widget)$" }, { float = true, pin = true })
+-- Keep the widget small, floating, top-right and never focused. It is not
+-- pinned, so games and Freebuff stay on top until you call it (SUPER + ALT + W).
+o.window({ class = "^(voxchat-widget)$" }, { float = true, no_focus = true, no_anim = true, move = "monitor_w-window_w-12 monitor_h-window_h-40" })
+-- No Omarchy/hyprbars titlebar: the panel is only 122 px tall.
+hl.window_rule({ name = "voxchat-widget-no-bar", match = { class = "^(voxchat-widget)$" }, ["hyprbars:no_bar"] = true })
 LUA
 # Caps Lock must not act as a caps modifier. Set xkb option caps:none once.
 if [ -f "$HYPR/input.lua" ] && ! grep -q 'caps:none' "$HYPR/input.lua"; then
@@ -201,7 +204,7 @@ if [ -f "$HYPR/autostart.lua" ] && ! grep -q 'voxchat daemon' "$HYPR/autostart.l
   printf '\n-- VoxChat dictation/read-aloud daemon.\no.launch_on_start("voxchat daemon")\n' >> "$HYPR/autostart.lua"
 fi
 if [ -f "$HYPR/autostart.lua" ] && ! grep -q 'voxchat widget' "$HYPR/autostart.lua"; then
-  printf 'o.launch_on_start("voxchat widget")\n' >> "$HYPR/autostart.lua"
+  printf 'o.launch_on_start("voxchat widget --hidden")\n' >> "$HYPR/autostart.lua"
 fi
 
 # Start (or restart) now and reload Hyprland so hotkeys work at once.

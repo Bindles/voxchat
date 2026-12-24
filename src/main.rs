@@ -460,14 +460,36 @@ fn widget_running(pid_path: &std::path::Path) -> Option<u32> {
     }
 }
 
-fn widget_cmd() -> i32 {
+/// Ask the running widget to show/hide. Returns false when no control socket.
+fn widget_control(arg: &str) -> bool {
+    let sock = util::runtime_dir().join("widget.sock");
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(600)));
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(600)));
+    if stream.write_all(arg.as_bytes()).is_err() || stream.write_all(b"\n").is_err() {
+        return false;
+    }
+    let _ = stream.flush();
+    let mut out = String::new();
+    let _ = stream.read_to_string(&mut out);
+    true
+}
+
+fn widget_cmd(arg: &str) -> i32 {
     util::ensure_dir(&util::runtime_dir());
     util::ensure_dir(&util::state_dir());
     let pid_path = util::runtime_dir().join("widget.pid");
     if let Some(pid) = widget_running(&pid_path) {
+        if widget_control("toggle") {
+            println!("VoxChat widget toggled (pid {})", pid);
+            return 0;
+        }
         println!("VoxChat widget is already running (pid {})", pid);
         return 0;
     }
+    let start_hidden = matches!(arg, "hidden" | "--hidden");
     let exe = env::current_exe().ok();
     let widget = exe
         .as_ref()
@@ -507,6 +529,9 @@ fn widget_cmd() -> i32 {
     } else {
         Command::new(&widget)
     };
+    if start_hidden {
+        cmd.arg("--hidden");
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log2))
@@ -691,7 +716,7 @@ fn main() {
         Some("doctor") => doctor(),
         Some("config") => config_cmd(&args[1..]),
         Some("voices") => voices_cmd(),
-        Some("widget") => widget_cmd(),
+        Some("widget") => widget_cmd(args.get(1).map(|s| s.as_str()).unwrap_or("")),
         Some("vocab") => vocab_cmd(&args[1..]),
         Some("transcribe-file") => match args.get(1) {
             Some(p) => transcribe_file(p),

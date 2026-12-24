@@ -59,30 +59,32 @@ Logs: `~/.local/state/voxchat/voxchat.log` and `whisper-server.log`.
 
 ## VoxChat widget (auto-read + auto-send + game mode + wake mode)
 
-`voxchat widget` opens a small dark floating panel (about 276 x 304, pinned
-above other windows on Hyprland via a window rule). It starts in under a
-second and stays light: it polls the daemon 4 times a second and repaints only
-when needed. The desktop entry is **VoxChat Widget** in your app launcher, and
-it also starts with Hyprland (`o.launch_on_start("voxchat widget")`).
+`voxchat widget` toggles a small dark panel (280 x 122). It starts hidden on
+a closed Hyprland scratchpad workspace (`special:voxchat`) and appears in the
+top-right corner only when called with `SUPER + ALT + W` (or the desktop entry
+**VoxChat Widget**). It also starts hidden with Hyprland
+(`o.launch_on_start("voxchat widget --hidden")`).
+
+The window rule in `~/.config/hypr/voxchat.lua` keeps it floating, unfocused
+(`no_focus`) and **not pinned**, so it never steals focus or sits on top of a
+game or the Freebuff window unless you call it. It hides again when you close
+it with the `×` button, press `SUPER + ALT + W`, switch to another window, or
+open a fullscreen game.
 
 What it shows:
 
-- Header: `VoxChat` and a status dot with `idle` (green), `speaking` (amber),
-  `listening` (amber, wake mode listening for the sentence), `muted` (grey)
-  or `daemon off` (grey).
-- A big **Auto-read: ON / OFF** button. One click toggles auto-read.
-- A big **Auto-send: ON (Enter) / OFF** button. One click toggles auto-send
-  (press Enter after dictation).
-- A big **Game mode: OFF / ON (PTT off)** button. One click toggles game mode.
-- A big **Wake mode: OFF / ON** button. One click toggles wake mode (same
-  daemon command as `SUPER + ALT + Z`). While it is on, a line below shows the
-  state even in game mode: `Wake: waiting for wake word` or
-  `Wake: listening... speak now`.
-- Hints: `Hold Caps Lock to talk. Double-tap Caps Lock for game mode.` or,
-  in game mode, `Caps Lock PTT is off. Double-tap Caps Lock or click here to
-  leave game mode.`
+- Header: `VoxChat`, one short state line with a dot (`listening`,
+  `transcribing`, `done`, `ready`, `speaking`, `muted`, `waiting for wake
+  word`, or `daemon off`), and a `×` close button.
+- Compact 2 x 2 toggles: **Auto-read: ON/OFF**, **Auto-send: ON/OFF**, **Game:
+  ON/OFF** and **Wake: ON/OFF**. Each command is the same as before.
+- A small hint under the toggles when game mode is on: `PTT off - double-tap
+  Caps Lock to leave`.
 
-If the daemon is off, the widget shows **Start daemon** and can start it.
+If the daemon is off, the widget shows `Daemon is not running.` with a
+**Start** button. The widget polls the daemon 4 times a second while visible
+and only repaints when needed; `voxchat widget` toggles it through a local
+control socket in `~/.local/run/voxchat/widget.sock`.
 
 ## Caps Lock mic key and game mode
 

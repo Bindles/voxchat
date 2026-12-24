@@ -36,6 +36,8 @@ struct Core {
     last_tap_up: Option<Instant>,
     wake: bool,
     wake_state: String,
+    /// Dictations currently in whisper/inject (for the widget state line).
+    dict_busy: u32,
     wake_gen: u64,
     wake_child: Option<Child>,
     wake_stdin: Option<ChildStdin>,
@@ -72,6 +74,7 @@ impl Core {
             last_tap_up: None,
             wake,
             wake_state: "off".into(),
+            dict_busy: 0,
             wake_gen: 0,
             wake_child: None,
             wake_stdin: None,
@@ -272,9 +275,11 @@ fn handle_command(
         "widget-status" => {
             let c = lock(core);
             let yn = |b: bool| if b { "on" } else { "off" };
+            let listening = c.recording.is_some() || (c.wake && c.wake_state == "listening");
+            let transcribing = c.dict_busy > 0;
             (
                 format!(
-                    "daemon=on autoread={} speaking={} game={} muted={} wake={} wake_state={} auto_send={} wake_phrases={}",
+                    "daemon=on autoread={} speaking={} game={} muted={} wake={} wake_state={} auto_send={} wake_phrases={} listening={} transcribing={}",
                     yn(c.autoread),
                     yn(c.speaking),
                     yn(c.game_mode),
@@ -282,7 +287,9 @@ fn handle_command(
                     yn(c.wake),
                     c.wake_state,
                     yn(c.cfg.auto_send),
-                    config::wake_phrases(&c.cfg).join(",")
+                    config::wake_phrases(&c.cfg).join(","),
+                    yn(listening),
+                    yn(transcribing)
                 ),
                 false,
             )
@@ -1004,6 +1011,19 @@ fn stop_wake(core: &Arc<Mutex<Core>>) {
 /// Returns true when the worker should stay in listening mode (the utterance
 /// was only the wake phrase or silence, so VoxChat asks it for the sentence).
 fn handle_wake_utterance(core: &Arc<Mutex<Core>>, cfg: &Config, pcm: &[u8], gen: u64) -> bool {
+    lock(core).dict_busy += 1;
+    let keep = handle_wake_utterance_inner(core, cfg, pcm, gen);
+    let mut c = lock(core);
+    c.dict_busy = c.dict_busy.saturating_sub(1);
+    keep
+}
+
+fn handle_wake_utterance_inner(
+    core: &Arc<Mutex<Core>>,
+    cfg: &Config,
+    pcm: &[u8],
+    gen: u64,
+) -> bool {
     let t0 = Instant::now();
     let wav = audio::wav_bytes(pcm, 16000);
     let raw = match transcribe(core, cfg, &wav) {
@@ -1191,6 +1211,7 @@ fn transcribe(core: &Arc<Mutex<Core>>, cfg: &Config, wav: &[u8]) -> Result<Strin
 
 fn dict_worker(core: Arc<Mutex<Core>>, rx: Receiver<DictJob>) {
     while let Ok(job) = rx.recv() {
+        lock(&core).dict_busy += 1;
         let cfg = lock(&core).cfg.clone();
         let t0 = Instant::now();
         let res = transcribe(&core, &cfg, &job.wav);
@@ -1205,6 +1226,8 @@ fn dict_worker(core: Arc<Mutex<Core>>, rx: Receiver<DictJob>) {
                     || lower.contains("(silence)");
                 if junk {
                     util::log(&format!("no speech detected ({} ms)", stt_ms));
+                    let mut c = lock(&core);
+                    c.dict_busy = c.dict_busy.saturating_sub(1);
                     continue;
                 }
                 let t1 = Instant::now();
@@ -1253,6 +1276,8 @@ fn dict_worker(core: Arc<Mutex<Core>>, rx: Receiver<DictJob>) {
                 util::notify(cfg.notify, &format!("Transcription failed: {}", e));
             }
         }
+        let mut c = lock(&core);
+        c.dict_busy = c.dict_busy.saturating_sub(1);
     }
 }
 
