@@ -62,10 +62,13 @@ about 1.3 GB of VRAM at 0 % CPU idle. A dictation is then one local HTTP POST
 instead of a process start. A one-shot `whisper-cli` run takes about 1.5 s more
 per clip.
 
-**2. The GPU does the work.** whisper.cpp runs on the RTX 3060 through Vulkan.
-A 6.5 second clip transcribes in about 110 ms. On this PC a short warm dictation
-takes about 150 ms end to end for speech-to-text, measured with
-`voxchat status` and the log.
+**2. The GPU does the work, at boost clock.** whisper.cpp runs on the RTX 3060
+through Vulkan. A warm short clip transcribes in about 92 ms. The catch was
+idle clock drop: after a few seconds the card fell to 210 MHz, so the first
+dictation took 260-440 ms end to end. A 22 KB Vulkan helper (`voxchat-gpuheat`)
+now keeps the GPU at boost clock while the key is held and is killed on
+release. Release-to-text dropped from 373 ms to **114 ms** in the loopback
+test, with the same words and accuracy. Details: `docs/STT-SPEED.md`.
 
 **3. Audio never touches the disk.** `pw-record` writes raw PCM (16 kHz, mono,
 16-bit) to a pipe that ends in memory. On release the daemon normalizes the

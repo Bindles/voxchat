@@ -22,6 +22,14 @@ cargo build --release
 mkdir -p "$DATA/bin" "$DATA/models" "$DATA/voices" "$BIN" "$HYPR"
 install -m 755 "$ROOT/target/release/voxchat" "$BIN/voxchat"
 install -m 755 "$ROOT/target/release/voxchat-widget" "$BIN/voxchat-widget"
+
+# Tiny Vulkan helper that keeps the GPU at boost clock while recording.
+if [ -x "$ROOT/target/release/voxchat-gpuheat" ] || scripts/build-gpuheat.sh; then
+  install -m 755 "$ROOT/target/release/voxchat-gpuheat" "$DATA/bin/voxchat-gpuheat"
+  say "GPU clock heartbeat helper installed."
+else
+  say "WARNING: voxchat-gpuheat not built; press-time GPU warm-up uses the slower whisper ping fallback."
+fi
 install -m 644 "$ROOT/lib/freebuff-replies.cjs" "$DATA/freebuff-replies.cjs"
 
 # Desktop entry for the VoxChat widget (auto-read ON/OFF + game mode).

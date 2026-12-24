@@ -12,7 +12,7 @@ Everything runs on this machine. No cloud. No accounts. No wrappers.
 | Part | Choice | Why |
 | --- | --- | --- |
 | Core | One small Rust binary (`voxchat`, std only, ~3 MB RAM idle), warm recorder pre-started at daemon launch | Fast start, low idle use |
-| Speech-to-text | whisper.cpp server, Vulkan GPU build, `ggml-small.en-q5_1` | RTX 3060 Vulkan: ~110 ms per 6.5 s clip |
+| Speech-to-text | whisper.cpp server, Vulkan GPU build, `ggml-small.en-q5_1`, GPU clock heartbeat while recording | RTX 3060 Vulkan: ~90 ms warm short clip; see `docs/STT-SPEED.md` |
 | Noise gate | Silero VAD (`ggml-silero-v5.1.2.bin`) | Silence/noise gives no text instead of hallucinated words |
 | Voice out | Kokoro-82M (`kokoro-onnx` + ONNX Runtime on the RTX 3060, voice `af_heart`) + `paplay`; Piper as fallback | Natural warm voice, about 0.1-0.25 s to first audio on GPU |
 | Typing | `wtype` (Wayland virtual keyboard); clipboard paste fallback | Works in every focused window, including Electron |
@@ -96,18 +96,25 @@ Measured on this PC (same 30 ms poll, real desktop):
 
 - Pressing PTT to the panel showing `listening`: median **17 ms** (mean 17 ms,
   max 28 ms), down from median 96 ms (mean 103 ms, max 211 ms).
-- Release to the text landing (fake `wtype`, 1.65 s clip): median **230 ms**
-  (before 233 ms). Whisper inference is about 185-315 ms of that and varies
-  per run; the fixed path around it got shorter: audio stop handling 0.7 ms ->
-  0.3 ms, injection 4 ms -> 2 ms, and the microphone is already open so
-  capture starts at once instead of after the 149 ms `pw-record` start.
+- Release to the text landing (fake `wtype`, 8 short sentences x 2, 2.5 s
+  idle before every take): median **114 ms** (range 108-127 ms), down from
+  **373 ms** before the GPU clock heartbeat (range 263-443 ms). Whisper
+  inference itself is **92 ms** median (85-103 ms), down from 368 ms. In the
+  real desktop (1.65 s clip) the earlier fixed path was 230 ms; the new
+  heartbeat removes the 100-260 ms post-idle GPU clock ramp.
 
 Speed notes: the daemon pre-warms its recorder at startup, so push-to-talk
 only marks the buffer start and release copies it without killing or waiting
-for a process. The whisper request skips the old pre-flight `/` check, the
-vocabulary prompt is cached by file size/mtime, clipboard and selection are
-read in parallel with transcription, and Hyprland focus/active-window calls go
-through the compositor socket instead of `hyprctl`.
+for a process. While the key is held, `voxchat-gpuheat` (a 22 KB Vulkan
+compute helper installed by `install.sh`) keeps the RTX 3060 at boost clock;
+it is killed on release, so whisper-server runs at full clock with no queued
+work. If the helper is missing, VoxChat falls back to pinging whisper-server
+with a tiny warm-up clip about once a second. See `docs/STT-SPEED.md` for the
+full model/runtime comparison, sources and before/after numbers. The whisper
+request skips the old pre-flight `/` check, the vocabulary prompt is cached by
+file size/mtime, clipboard and selection are read in parallel with
+transcription, and Hyprland focus/active-window calls go through the
+compositor socket instead of `hyprctl`.
 
 ## Caps Lock mic key and game mode
 
@@ -377,6 +384,11 @@ Config file: `~/.config/voxchat/config` (key=value). Use
 - **Voice speed** (`length_scale=`): `1.0` normal, `0.9` faster, `1.15` slower.
 - **GPU/CPU** (`whisper_threads=6`): the Vulkan backend uses the RTX 3060; the CPU
   thread count matters only if the GPU is unavailable or `use_server=false`.
+- **GPU clock heartbeat** (`voxchat-gpuheat`): `install.sh` builds and installs
+  the helper (`scripts/build-gpuheat.sh`, needs `g++`, `glslc` and the vendored
+  Vulkan headers). It runs only while push-to-talk or wake listening records
+  and holds the GPU at boost clock. Without it, VoxChat falls back to the
+  slower whisper warm-up ping loop. No config key is needed.
 - **VRAM vs latency** (`use_server=true`): whisper-server stays loaded (about 1.3 GB
   VRAM, 0 % CPU idle) so the first word comes back in about 0.1 s. Set
   `use_server=false` to run one-shot `whisper-cli` per dictation (frees VRAM but

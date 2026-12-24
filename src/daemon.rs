@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -45,6 +46,12 @@ struct Core {
     tts_counter: u64,
     slot: audio::PlayerSlot,
     whisper_child: Option<Child>,
+    /// Owner of the press-time GPU warm-up (0 = none, 1 = PTT, 2 = wake).
+    warm_owner: u8,
+    /// Vulkan compute helper that holds the GPU at boost clock while recording.
+    heat_child: Option<Child>,
+    warm_stop: Option<Arc<AtomicBool>>,
+    warm_handle: Option<std::thread::JoinHandle<()>>,
     fb_child: Option<Child>,
     fb_gen: u64,
     started: Instant,
@@ -82,6 +89,10 @@ impl Core {
             tts_counter: 0,
             slot: audio::PlayerSlot::default(),
             whisper_child: None,
+            warm_owner: 0,
+            heat_child: None,
+            warm_stop: None,
+            warm_handle: None,
             fb_child: None,
             fb_gen: 0,
             started: Instant::now(),
@@ -163,6 +174,10 @@ pub fn run(cfg: Config) {
                         lock(&core2).whisper_child = Some(child);
                         if stt::wait_ready(&cfg2, 20) {
                             util::log("whisper-server ready");
+                            // Compile the Vulkan pipeline and lift the GPU out
+                            // of idle now, not on the first dictation.
+                            stt::warmup(&cfg2);
+                            util::log("whisper-server warmed");
                         } else {
                             util::log("whisper-server did not become ready in 20 s");
                         }
@@ -213,6 +228,8 @@ pub fn run(cfg: Config) {
     if shutdown {
         util::log("daemon shutting down");
     }
+    stop_gpu_warm(&core, WARM_PTT);
+    stop_gpu_warm(&core, WARM_WAKE);
     let mut c = lock(&core);
     stop_autoread_locked(&mut c);
     c.wake_gen += 1;
@@ -345,6 +362,7 @@ fn handle_command(
             _ => ("usage: ptt down|up|toggle".into(), false),
         },
         "cancel" => {
+            stop_gpu_warm(core, WARM_PTT);
             let had = {
                 let mut c = lock(core);
                 c.rec_id += 1;
@@ -490,6 +508,7 @@ fn ptt_down(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
             "ptt down: double-tap -> game mode {}",
             if on { "on" } else { "off" }
         ));
+        stop_gpu_warm(core, WARM_PTT);
         let had = {
             let mut c = lock(core);
             c.recording.take().is_some()
@@ -544,6 +563,7 @@ fn ptt_up(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
         return "game mode (Caps Lock PTT off)".into();
     }
     if release_double {
+        stop_gpu_warm(core, WARM_PTT);
         let had = {
             let mut c = lock(core);
             c.last_tap_up = None;
@@ -560,6 +580,7 @@ fn ptt_up(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
     }
     if is_short {
         // Single quick tap: no dictation. Remember it to spot a double-tap.
+        stop_gpu_warm(core, WARM_PTT);
         let had = {
             let mut c = lock(core);
             c.recording.take().is_some()
@@ -577,6 +598,9 @@ fn ptt_up(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
 }
 
 fn set_game_mode(core: &Arc<Mutex<Core>>, on: bool) -> String {
+    if on {
+        stop_gpu_warm(core, WARM_PTT);
+    }
     let (changed, notify) = {
         let mut c = lock(core);
         let changed = c.game_mode != on;
@@ -870,6 +894,20 @@ mod tests {
             "I am talking to Sam."
         );
     }
+
+    #[test]
+    fn warmup_clip_is_canonical_16k_mono_pcm16_wav() {
+        let w = crate::stt::WARMUP_WAV;
+        assert!(w.len() > 44);
+        assert_eq!(&w[0..4], b"RIFF");
+        assert_eq!(&w[8..12], b"WAVE");
+        assert_eq!(&w[12..16], b"fmt ");
+        assert_eq!(u16::from_le_bytes([w[20], w[21]]), 1); // PCM
+        assert_eq!(u16::from_le_bytes([w[22], w[23]]), 1); // mono
+        assert_eq!(u32::from_le_bytes([w[24], w[25], w[26], w[27]]), 16000);
+        assert_eq!(u16::from_le_bytes([w[34], w[35]]), 16); // bits
+        assert_eq!(&w[36..40], b"data");
+    }
 }
 
 fn start_wake(core: &Arc<Mutex<Core>>) {
@@ -962,12 +1000,16 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
                 } else if let Some(rest) = line.strip_prefix("WAKE") {
                     util::log(&format!("wake word detected: {}", rest.trim()));
                     lock(&core2).wake_state = "listening".into();
+                    start_gpu_warm(&core2, WARM_WAKE);
                 } else if line == "LISTENING" {
                     lock(&core2).wake_state = "listening".into();
+                    start_gpu_warm(&core2, WARM_WAKE);
                 } else if line == "TIMEOUT" {
                     util::log("wake: no speech after wake word");
+                    stop_gpu_warm(&core2, WARM_WAKE);
                     lock(&core2).wake_state = "waiting".into();
                 } else if let Some(b64) = line.strip_prefix("UTTERANCE ") {
+                    stop_gpu_warm(&core2, WARM_WAKE);
                     let mut keep_listening = false;
                     if let Some(pcm) = util::base64_decode(b64) {
                         keep_listening = handle_wake_utterance(&core2, &cfg2, &pcm, gen);
@@ -985,11 +1027,13 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
                     }
                 } else if line.starts_with("ERROR") {
                     util::log(&format!("wake worker error: {}", line));
+                    stop_gpu_warm(&core2, WARM_WAKE);
                     lock(&core2).wake_state = "off".into();
                 } else {
                     util::log(&format!("wake: {}", line));
                 }
             }
+            stop_gpu_warm(&core2, WARM_WAKE);
             util::log("wake worker stdout closed");
         });
     }
@@ -1005,6 +1049,7 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
 }
 
 fn stop_wake(core: &Arc<Mutex<Core>>) {
+    stop_gpu_warm(core, WARM_WAKE);
     let mut c = lock(core);
     c.wake_gen += 1;
     c.wake_state = "off".into();
@@ -1107,6 +1152,109 @@ fn handle_wake_utterance_inner(
     false
 }
 
+const WARM_PTT: u8 = 1;
+const WARM_WAKE: u8 = 2;
+
+/// Keep the GPU at boost clock while the user is speaking. The first GPU
+/// inference after ~1.5 s of idle pays a 100-260 ms clock-ramp penalty on the
+/// RTX 3060. `voxchat-gpuheat` is a tiny Vulkan compute helper spawned on press
+/// and killed on release; it holds P0 without touching whisper-server, so the
+/// release path is not delayed. If the helper is missing, fall back to sending
+/// the warm-up clip to whisper-server about once a second. One owner at a time;
+/// `owner` decides who may stop it.
+fn start_gpu_warm(core: &Arc<Mutex<Core>>, owner: u8) {
+    let cfg = {
+        let mut c = lock(core);
+        if !c.cfg.use_server || c.warm_owner != 0 {
+            return;
+        }
+        c.warm_owner = owner;
+        c.cfg.clone()
+    };
+    let helper = cfg.bin_dir.join("voxchat-gpuheat");
+    if helper.exists() {
+        let spawned = Command::new(&helper)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(mut ch) => {
+                let mut c = lock(core);
+                if c.warm_owner == owner {
+                    c.heat_child = Some(ch);
+                    return;
+                }
+                // stop_gpu_warm ran while we were spawning.
+                drop(c);
+                let _ = ch.kill();
+                let _ = ch.wait();
+                return;
+            }
+            Err(e) => util::log(&format!("gpu heat helper failed to start: {}", e)),
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut c = lock(core);
+        if c.warm_owner != owner {
+            return;
+        }
+        c.warm_stop = Some(stop.clone());
+    }
+    let cfg2 = cfg.clone();
+    let stop_thread = stop.clone();
+    let handle = thread::spawn(move || {
+        while !stop_thread.load(Ordering::Relaxed) {
+            stt::warmup(&cfg2);
+            // Sleep ~0.9 s after the warm-up reply, in small steps so a release
+            // is not held up.
+            let until = Instant::now() + Duration::from_millis(900);
+            while Instant::now() < until {
+                if stop_thread.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    let mut c = lock(core);
+    if c.warm_owner != owner {
+        drop(c);
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        return;
+    }
+    c.warm_handle = Some(handle);
+}
+
+/// Stop the GPU warm-up owned by `owner` and wait for it to end, so the real
+/// dictation never shares the GPU with the heartbeat.
+fn stop_gpu_warm(core: &Arc<Mutex<Core>>, owner: u8) {
+    let (heat, stop, handle) = {
+        let mut c = lock(core);
+        if c.warm_owner != owner {
+            return;
+        }
+        c.warm_owner = 0;
+        (
+            c.heat_child.take(),
+            c.warm_stop.take(),
+            c.warm_handle.take(),
+        )
+    };
+    if let Some(mut ch) = heat {
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+    if let Some(s) = stop {
+        s.store(true, Ordering::Relaxed);
+    }
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+}
+
 fn start_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
     let mut c = lock(core);
     if c.recording.is_some() {
@@ -1120,6 +1268,7 @@ fn start_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String
             let id = c.rec_id;
             let max = cfg.max_record_secs.max(5);
             drop(c);
+            start_gpu_warm(core, WARM_PTT);
             let core2 = core.clone();
             let tx2 = dict_tx.clone();
             thread::spawn(move || {
@@ -1146,6 +1295,7 @@ fn start_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String
 }
 
 fn finish_recording(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
+    stop_gpu_warm(core, WARM_PTT);
     let (started, cfg) = {
         let mut c = lock(core);
         (c.recording.take(), c.cfg.clone())

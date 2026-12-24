@@ -7,6 +7,20 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+/// Short speech clip (0.68 s, 16 kHz mono PCM16) used once at startup to compile
+/// the Vulkan pipeline, and as a fallback heartbeat when `voxchat-gpuheat` is
+/// not installed. The first inference after GPU idle pays a clock-ramp penalty.
+pub const WARMUP_WAV: &[u8] = include_bytes!("../samples/warmup.wav");
+
+/// Send the warm-up clip to whisper-server. Errors are ignored: this is only a
+/// latency trick and must never affect dictation.
+pub fn warmup(cfg: &Config) {
+    if !cfg.use_server {
+        return;
+    }
+    let _ = transcribe_server(cfg, WARMUP_WAV);
+}
+
 fn server_bin(cfg: &Config) -> std::path::PathBuf {
     cfg.bin_dir.join("whisper-server")
 }
@@ -21,7 +35,10 @@ pub fn start_server(cfg: &Config) -> Result<Child, String> {
         return Err(format!("whisper-server not found at {}", bin.display()));
     }
     if !cfg.model.exists() {
-        return Err(format!("whisper model not found at {}", cfg.model.display()));
+        return Err(format!(
+            "whisper model not found at {}",
+            cfg.model.display()
+        ));
     }
     util::ensure_dir(&util::state_dir());
     let log_path = util::state_dir().join("whisper-server.log");
@@ -51,7 +68,8 @@ pub fn start_server(cfg: &Config) -> Result<Child, String> {
     if let Some(dir) = bin.parent() {
         cmd.env("LD_LIBRARY_PATH", dir);
     }
-    cmd.spawn().map_err(|e| format!("cannot start whisper-server: {}", e))
+    cmd.spawn()
+        .map_err(|e| format!("cannot start whisper-server: {}", e))
 }
 
 pub fn server_ready(cfg: &Config) -> bool {
@@ -67,13 +85,19 @@ pub fn server_ready(cfg: &Config) -> bool {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let req = format!("GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", addr);
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        addr
+    );
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
     let mut buf = [0u8; 64];
     match stream.read(&mut buf) {
-        Ok(n) if n > 0 => String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200") || String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.0 200"),
+        Ok(n) if n > 0 => {
+            String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200")
+                || String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.0 200")
+        }
         _ => false,
     }
 }
@@ -163,7 +187,11 @@ pub fn parse_text_field(body: &str) -> Option<String> {
 
 fn form_field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
     body.extend_from_slice(
-        format!("--{}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n", boundary, name, value).as_bytes(),
+        format!(
+            "--{}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
+            boundary, name, value
+        )
+        .as_bytes(),
     );
 }
 
@@ -210,23 +238,33 @@ pub fn transcribe_server(cfg: &Config, wav: &[u8]) -> Result<String, String> {
         boundary,
         body.len()
     );
-    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| e.to_string())?;
     stream.write_all(&body).map_err(|e| e.to_string())?;
     let _ = stream.flush();
 
     let mut resp = Vec::new();
     stream.read_to_end(&mut resp).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&resp);
-    let (headers, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| format!("bad whisper-server response: {}", text.chars().take(160).collect::<String>()))?;
+    let (headers, body) = text.split_once("\r\n\r\n").ok_or_else(|| {
+        format!(
+            "bad whisper-server response: {}",
+            text.chars().take(160).collect::<String>()
+        )
+    })?;
     if !headers.starts_with("HTTP/1.1 200") && !headers.starts_with("HTTP/1.0 200") {
         return Err(format!(
             "whisper-server error: {}",
             body.chars().take(200).collect::<String>()
         ));
     }
-    parse_text_field(body).ok_or_else(|| format!("no text in whisper-server reply: {}", body.chars().take(200).collect::<String>()))
+    parse_text_field(body).ok_or_else(|| {
+        format!(
+            "no text in whisper-server reply: {}",
+            body.chars().take(200).collect::<String>()
+        )
+    })
 }
 
 /// Fallback: one-shot whisper-cli on a temporary WAV file.
@@ -268,7 +306,10 @@ pub fn transcribe_cli(cfg: &Config, wav: &[u8]) -> Result<String, String> {
     if !out.status.success() {
         return Err(format!(
             "whisper-cli failed: {}",
-            String::from_utf8_lossy(&out.stderr).chars().take(200).collect::<String>()
+            String::from_utf8_lossy(&out.stderr)
+                .chars()
+                .take(200)
+                .collect::<String>()
         ));
     }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
