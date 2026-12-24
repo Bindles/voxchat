@@ -99,6 +99,25 @@ fn json_string_field(body: &str, field: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+/// Focus a window by Hyprland selector (for example `class:freebuff` or
+/// `address:0x...`). Hyprland 0.56+ with a Lua config needs the Lua dispatcher
+/// form; older hyprlang configs use the plain string form. Try both.
+fn focus_window(selector: &str) -> bool {
+    if let Some(out) = hyprctl(&["dispatch", "focuswindow", selector]) {
+        if out.trim_start().starts_with("ok") {
+            return true;
+        }
+    }
+    let escaped = selector.replace('\\', "\\\\").replace('"', "\\\"");
+    let lua = format!("hl.dsp.focus({{ window = \"{}\" }})", escaped);
+    if let Some(out) = hyprctl(&["dispatch", &lua]) {
+        if out.trim_start().starts_with("ok") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Focus the Freebuff Desktop window. Returns the previous window address so
 /// it can be restored, or None when Hyprland or the window is not available.
 fn focus_freebuff() -> Option<String> {
@@ -108,8 +127,7 @@ fn focus_freebuff() -> Option<String> {
     if prev_class.eq_ignore_ascii_case("freebuff") {
         return Some(prev_addr);
     }
-    let out = hyprctl(&["dispatch", "focuswindow", "class:freebuff"])?;
-    if out.trim().starts_with("ok") {
+    if focus_window("class:freebuff") {
         thread::sleep(Duration::from_millis(90));
         Some(prev_addr)
     } else {
@@ -120,7 +138,7 @@ fn focus_freebuff() -> Option<String> {
 fn restore_focus(addr: &str) {
     if !addr.is_empty() && addr != "0x0" {
         let arg = format!("address:{}", addr);
-        let _ = hyprctl(&["dispatch", "focuswindow", &arg]);
+        let _ = focus_window(&arg);
     }
 }
 
