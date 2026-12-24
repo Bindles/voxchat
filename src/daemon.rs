@@ -130,7 +130,11 @@ pub fn run(cfg: Config) {
             std::env::set_var("LD_LIBRARY_PATH", kept.join(":"));
         }
     }
-    util::log(&format!("daemon starting pid={} model={}", std::process::id(), cfg.model.display()));
+    util::log(&format!(
+        "daemon starting pid={} model={}",
+        std::process::id(),
+        cfg.model.display()
+    ));
 
     let core = Arc::new(Mutex::new(Core::new(cfg)));
     let (dict_tx, dict_rx) = mpsc::channel::<DictJob>();
@@ -298,8 +302,18 @@ fn handle_command(
                 (want, c.cfg.notify)
             };
             util::log(&format!("auto_send {}", if want { "on" } else { "off" }));
-            util::notify(notify, if want { "Auto-send after dictation: on" } else { "Auto-send after dictation: off" });
-            (format!("auto_send {}", if want { "on" } else { "off" }), false)
+            util::notify(
+                notify,
+                if want {
+                    "Auto-send after dictation: on"
+                } else {
+                    "Auto-send after dictation: off"
+                },
+            );
+            (
+                format!("auto_send {}", if want { "on" } else { "off" }),
+                false,
+            )
         }
         "ptt" | "talk" => match arg {
             "down" | "start" | "" => (ptt_down(core, dict_tx), false),
@@ -373,7 +387,10 @@ fn handle_command(
             } else {
                 stop_tts(core);
             }
-            util::notify(notify_msg.0, if want { "Speech muted" } else { "Speech on" });
+            util::notify(
+                notify_msg.0,
+                if want { "Speech muted" } else { "Speech on" },
+            );
             (format!("muted {}", if want { "on" } else { "off" }), false)
         }
         "autoread" => {
@@ -393,7 +410,10 @@ fn handle_command(
                 stop_autoread_locked(&mut lock(core));
                 util::notify(notify, "Auto-read Freebuff Desktop replies: off");
             }
-            (format!("autoread {}", if want { "on" } else { "off" }), false)
+            (
+                format!("autoread {}", if want { "on" } else { "off" }),
+                false,
+            )
         }
         "reload" => {
             let (old_wake, old_words) = {
@@ -452,7 +472,10 @@ fn ptt_down(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
     };
     if double_tap {
         let on = !game;
-        util::log(&format!("ptt down: double-tap -> game mode {}", if on { "on" } else { "off" }));
+        util::log(&format!(
+            "ptt down: double-tap -> game mode {}",
+            if on { "on" } else { "off" }
+        ));
         let rec = {
             let mut c = lock(core);
             c.recording.take()
@@ -496,7 +519,10 @@ fn ptt_up(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
         && last_up.map(|t| t < down).unwrap_or(false);
     if game {
         if release_double {
-            util::log(&format!("ptt up: dur={}ms double-tap -> game mode off", dur_ms));
+            util::log(&format!(
+                "ptt up: dur={}ms double-tap -> game mode off",
+                dur_ms
+            ));
             return set_game_mode(core, false);
         }
         lock(core).last_tap_up = if is_short { Some(now) } else { None };
@@ -512,7 +538,10 @@ fn ptt_up(core: &Arc<Mutex<Core>>, dict_tx: &Sender<DictJob>) -> String {
         if let Some(r) = rec {
             let _ = r.stop();
         }
-        util::log(&format!("ptt up: dur={}ms double-tap -> game mode on", dur_ms));
+        util::log(&format!(
+            "ptt up: dur={}ms double-tap -> game mode on",
+            dur_ms
+        ));
         return set_game_mode(core, true);
     }
     if is_short {
@@ -573,32 +602,48 @@ fn wake_status_text(core: &Arc<Mutex<Core>>) -> String {
         return "wake: off".into();
     }
     let phrases = config::wake_phrases(&c.cfg).join(", ");
-    let worker = if c.wake_child.is_some() { "worker running" } else { "worker NOT running" };
-    let src = if c.cfg.source.is_empty() { "default mic" } else { c.cfg.source.as_str() };
-    format!("wake: on ({}, phrases: {}; {}; mic: {})", c.wake_state, phrases, worker, src)
+    let worker = if c.wake_child.is_some() {
+        "worker running"
+    } else {
+        "worker NOT running"
+    };
+    let src = if c.cfg.source.is_empty() {
+        "default mic"
+    } else {
+        c.cfg.source.as_str()
+    };
+    format!(
+        "wake: on ({}, phrases: {}; {}; mic: {}; target: {})",
+        c.wake_state, phrases, worker, src, c.cfg.inject_target
+    )
 }
 
-fn wake_auto_send(cfg: &Config, context: &str) -> bool {
-    if !cfg.auto_send {
-        return false;
+/// Type text into the configured target and press Enter there when auto_send
+/// is on. Returns (mode, enter_sent).
+fn inject_and_maybe_send(
+    cfg: &Config,
+    text: &str,
+    context: &str,
+) -> Result<(String, bool), String> {
+    let (mode, sent, enter_err) = inject::inject_and_send(cfg, text)?;
+    if sent {
+        util::log(&format!("auto_send: pressed Enter ({})", context));
     }
-    match inject::press_enter() {
-        Ok(()) => {
-            util::log(&format!("auto_send: pressed Enter ({})", context));
-            true
-        }
-        Err(e) => {
-            util::log(&format!("auto_send failed: {}", e));
-            util::notify(cfg.notify, &format!("Auto-send failed: {}", e));
-            false
-        }
+    if let Some(e) = enter_err {
+        util::log(&format!("auto_send failed: {}", e));
+        util::notify(cfg.notify, &format!("Auto-send failed: {}", e));
     }
+    Ok((mode, sent))
 }
 
 fn send_wake_continue(core: &Arc<Mutex<Core>>) -> bool {
     let mut c = lock(core);
     if let Some(stdin) = c.wake_stdin.as_mut() {
-        if stdin.write_all(b"CONTINUE\n").and_then(|_| stdin.flush()).is_ok() {
+        if stdin
+            .write_all(b"CONTINUE\n")
+            .and_then(|_| stdin.flush())
+            .is_ok()
+        {
             return true;
         }
     }
@@ -635,28 +680,182 @@ fn wake_command(core: &Arc<Mutex<Core>>, arg: &str) -> (String, bool) {
     }
 }
 
-/// Remove a leading wake phrase from transcribed text (e.g. "Buffy, ...").
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+fn trim_after_wake(rest: &str) -> String {
+    let rest = rest.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-' | '—' | '–')
+    });
+    rest.trim().to_string()
+}
+
+/// Keep only the text after the wake phrase. Speech before the wake phrase
+/// (for example "I am talking to Sam, Buffy move this window") is dropped.
+/// Whisper may mishear the wake word ("buffy" as "wuffy"), so a one-letter
+/// mismatch is accepted for that word.
 fn strip_wake_word(wake_words: &[String], text: &str) -> String {
     let t = text.trim();
-    let tl = t.to_lowercase();
+    let tl = t.to_ascii_lowercase();
     let mut phrases: Vec<&str> = wake_words
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
     phrases.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    for w in phrases {
-        let wl = w.to_lowercase();
-        if tl.starts_with(&wl) && t.is_char_boundary(w.len()) {
-            let rest = &t[w.len()..];
-            let rest = rest.trim_start_matches(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-' | '—' | '–')
-            });
-            return rest.trim().to_string();
+    let mut best: Option<usize> = None;
+    for &w in &phrases {
+        let wl = w.to_ascii_lowercase();
+        if wl.is_empty() || wl.len() > tl.len() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(rel) = tl[from..].find(&wl) {
+            let pos = from + rel;
+            if !t.is_char_boundary(pos) || !t.is_char_boundary(pos + wl.len()) {
+                from = pos + 1;
+                if from >= tl.len() {
+                    break;
+                }
+                while from < tl.len() && !t.is_char_boundary(from) {
+                    from += 1;
+                }
+                continue;
+            }
+            let boundary_before = pos == 0
+                || !t[..pos]
+                    .chars()
+                    .next_back()
+                    .map(|c| c.is_alphanumeric())
+                    .unwrap_or(false);
+            let end = pos + wl.len();
+            let boundary_after = end >= t.len()
+                || !t[end..]
+                    .chars()
+                    .next()
+                    .map(|c| c.is_alphanumeric())
+                    .unwrap_or(false);
+            if boundary_before && boundary_after {
+                best = Some(match best {
+                    Some(p) => p.min(pos),
+                    None => pos,
+                });
+                break;
+            }
+            from = pos + 1;
+            if from >= tl.len() {
+                break;
+            }
+            while from < tl.len() && !t.is_char_boundary(from) {
+                from += 1;
+            }
+        }
+    }
+    if let Some(pos) = best {
+        // Skip the wake phrase itself and any punctuation or spaces around it.
+        let wl = phrases
+            .iter()
+            .filter(|w| {
+                let wl = w.to_ascii_lowercase();
+                tl[pos..].starts_with(&wl)
+            })
+            .max_by_key(|w| w.len())
+            .map(|w| w.len())
+            .unwrap_or(0);
+        let rest = &t[pos + wl..];
+        return trim_after_wake(rest);
+    }
+    // Fallback: fuzzy match one word token at a time for single-word wake
+    // phrases (handles Whisper mishearing "buffy" as "wuffy").
+    let single: Vec<String> = phrases
+        .iter()
+        .filter(|w| !w.contains(char::is_whitespace))
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    if !single.is_empty() {
+        for (i, ch) in t.char_indices() {
+            if !ch.is_alphanumeric() {
+                continue;
+            }
+            if i > 0 {
+                let prev = t[..i].chars().next_back().unwrap_or(' ');
+                if prev.is_alphanumeric() {
+                    continue;
+                }
+            }
+            let mut end = i + ch.len_utf8();
+            for (j, c) in t[i + ch.len_utf8()..].char_indices() {
+                if c.is_alphanumeric() {
+                    end = i + ch.len_utf8() + j + c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word: String = t[i..end].to_ascii_lowercase();
+            let max_dist = if word.len() <= 5 { 1 } else { 2 };
+            if single.iter().any(|w| edit_distance(&word, w) <= max_dist) {
+                return trim_after_wake(&t[end..]);
+            }
         }
     }
     t.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_wake_word;
+
+    fn words() -> Vec<String> {
+        vec!["buffy".into()]
+    }
+
+    #[test]
+    fn strips_exact_wake_word_and_punctuation() {
+        assert_eq!(
+            strip_wake_word(&words(), "Buffy, move this window."),
+            "move this window."
+        );
+        assert_eq!(
+            strip_wake_word(&words(), "buffy move this window"),
+            "move this window"
+        );
+    }
+
+    #[test]
+    fn drops_speech_before_wake_word() {
+        assert_eq!(
+            strip_wake_word(&words(), "I'm talking to Sam, Buffy, move this window."),
+            "move this window."
+        );
+    }
+
+    #[test]
+    fn strips_misheard_wake_word() {
+        assert_eq!(
+            strip_wake_word(&words(), "Wuffy, move this window."),
+            "move this window."
+        );
+    }
+
+    #[test]
+    fn keeps_text_when_no_wake_word() {
+        assert_eq!(
+            strip_wake_word(&words(), "I am talking to Sam."),
+            "I am talking to Sam."
+        );
+    }
 }
 
 fn start_wake(core: &Arc<Mutex<Core>>) {
@@ -721,7 +920,11 @@ fn start_wake(core: &Arc<Mutex<Core>>) {
         "wake worker started gen={} phrases={} source={}",
         gen,
         phrases_arg,
-        if cfg.source.is_empty() { "default" } else { &cfg.source }
+        if cfg.source.is_empty() {
+            "default"
+        } else {
+            &cfg.source
+        }
     ));
     if let Some(out) = stdout {
         let core2 = core.clone();
@@ -827,7 +1030,11 @@ fn handle_wake_utterance(core: &Arc<Mutex<Core>>, cfg: &Config, pcm: &[u8], gen:
         let cont = send_wake_continue(core);
         util::log(&format!(
             "wake: no speech in utterance, {}",
-            if cont { "still listening for the sentence" } else { "back to waiting" }
+            if cont {
+                "still listening for the sentence"
+            } else {
+                "back to waiting"
+            }
         ));
         return cont;
     }
@@ -846,9 +1053,8 @@ fn handle_wake_utterance(core: &Arc<Mutex<Core>>, cfg: &Config, pcm: &[u8], gen:
         return cont;
     }
     let stt_ms = t0.elapsed().as_millis();
-    match inject::inject(cfg, &cleaned) {
-        Ok(mode) => {
-            let sent = wake_auto_send(cfg, "wake");
+    match inject_and_maybe_send(cfg, &cleaned, "wake") {
+        Ok((mode, sent)) => {
             let total = t0.elapsed().as_millis();
             util::log(&format!(
                 "wake dictated {} chars in {} ms (stt {} ms, inject {}/{}{})",
@@ -863,7 +1069,7 @@ fn handle_wake_utterance(core: &Arc<Mutex<Core>>, cfg: &Config, pcm: &[u8], gen:
             c.last_text = cleaned;
             c.last_stt_ms = stt_ms;
             c.last_total_ms = total;
-            c.last_inject = mode.to_string();
+            c.last_inject = mode;
             c.dictations += 1;
         }
         Err(e) => {
@@ -1009,10 +1215,9 @@ fn dict_worker(core: Arc<Mutex<Core>>, rx: Receiver<DictJob>) {
                 } else {
                     (String::new(), String::new())
                 };
-                match inject::inject(&cfg, &text) {
-                    Ok(mode) => {
+                match inject_and_maybe_send(&cfg, &text, "dictation") {
+                    Ok((mode, sent)) => {
                         let inj_ms = t1.elapsed().as_millis();
-                        let sent = wake_auto_send(&cfg, "dictation");
                         if cfg.learn {
                             let cfg2 = cfg.clone();
                             let injected = text.clone();
@@ -1034,7 +1239,7 @@ fn dict_worker(core: Arc<Mutex<Core>>, rx: Receiver<DictJob>) {
                         c.last_text = text;
                         c.last_stt_ms = stt_ms;
                         c.last_total_ms = total;
-                        c.last_inject = mode.to_string();
+                        c.last_inject = mode;
                         c.dictations += 1;
                     }
                     Err(e) => {
@@ -1098,7 +1303,10 @@ fn learn_worker(core: Arc<Mutex<Core>>) {
         if cfg.learn {
             match vocab::learn_from_freebuff(&cfg) {
                 Ok(added) if !added.is_empty() => {
-                    util::log(&format!("vocab learned from Freebuff text: {}", added.join(", ")));
+                    util::log(&format!(
+                        "vocab learned from Freebuff text: {}",
+                        added.join(", ")
+                    ));
                 }
                 Ok(_) => {}
                 Err(e) => util::log(&format!("vocab learn pass failed: {}", e)),
@@ -1178,7 +1386,12 @@ fn tts_worker(core: Arc<Mutex<Core>>, rx: Receiver<SpeakJob>) {
     }
 }
 
-fn enqueue_speak(core: &Arc<Mutex<Core>>, tx: &Sender<SpeakJob>, text: &str, source: &'static str) -> String {
+fn enqueue_speak(
+    core: &Arc<Mutex<Core>>,
+    tx: &Sender<SpeakJob>,
+    text: &str,
+    source: &'static str,
+) -> String {
     let text = text.trim();
     if text.is_empty() {
         return "nothing to say".into();
@@ -1229,7 +1442,10 @@ fn start_autoread(core: &Arc<Mutex<Core>>, tts_tx: &Sender<SpeakJob>) {
     }
     let notify = lock(core).cfg.notify;
     if !watcher.exists() {
-        util::log(&format!("freebuff watcher missing at {}", watcher.display()));
+        util::log(&format!(
+            "freebuff watcher missing at {}",
+            watcher.display()
+        ));
         util::notify(notify, "Auto-read unavailable: watcher file missing");
         return;
     }
@@ -1305,11 +1521,23 @@ fn status_text(core: &Arc<Mutex<Core>>) -> String {
     let mut s = String::new();
     s.push_str("voxchat daemon: running\n");
     s.push_str(&format!("uptime: {} s\n", c.started.elapsed().as_secs()));
-    s.push_str(&format!("recording: {}\n", if c.recording.is_some() { "yes" } else { "no" }));
+    s.push_str(&format!(
+        "recording: {}\n",
+        if c.recording.is_some() { "yes" } else { "no" }
+    ));
     s.push_str(&format!("muted: {}\n", if c.muted { "yes" } else { "no" }));
-    s.push_str(&format!("autoread: {}\n", if c.autoread { "yes" } else { "no" }));
-    s.push_str(&format!("speaking: {}\n", if c.speaking { "yes" } else { "no" }));
-    s.push_str(&format!("game_mode: {}\n", if c.game_mode { "on" } else { "off" }));
+    s.push_str(&format!(
+        "autoread: {}\n",
+        if c.autoread { "yes" } else { "no" }
+    ));
+    s.push_str(&format!(
+        "speaking: {}\n",
+        if c.speaking { "yes" } else { "no" }
+    ));
+    s.push_str(&format!(
+        "game_mode: {}\n",
+        if c.game_mode { "on" } else { "off" }
+    ));
     if c.wake {
         s.push_str(&format!("wake: on ({})\n", c.wake_state));
     } else {
@@ -1321,18 +1549,43 @@ fn status_text(core: &Arc<Mutex<Core>>) -> String {
     ));
     s.push_str(&format!(
         "wake_worker: {}\n",
-        if c.wake_child.is_some() { "running" } else { "not running" }
+        if c.wake_child.is_some() {
+            "running"
+        } else {
+            "not running"
+        }
     ));
     s.push_str(&format!(
         "wake_source: {}\n",
-        if c.cfg.source.is_empty() { "default mic" } else { c.cfg.source.as_str() }
+        if c.cfg.source.is_empty() {
+            "default mic"
+        } else {
+            c.cfg.source.as_str()
+        }
     ));
-    s.push_str(&format!("whisper-server: {}\n", if stt::server_ready(&c.cfg) { "ready" } else { "not ready" }));
-    s.push_str(&format!("model: {} ({})\n", c.cfg.model.display(), if c.cfg.model.exists() { "ok" } else { "missing" }));
+    s.push_str(&format!(
+        "whisper-server: {}\n",
+        if stt::server_ready(&c.cfg) {
+            "ready"
+        } else {
+            "not ready"
+        }
+    ));
+    s.push_str(&format!(
+        "model: {} ({})\n",
+        c.cfg.model.display(),
+        if c.cfg.model.exists() {
+            "ok"
+        } else {
+            "missing"
+        }
+    ));
     s.push_str(&format!("engine: {}\n", c.cfg.engine));
     let voice_ok = if c.cfg.is_kokoro() {
         tts::kokoro_python(&c.cfg).is_some()
-            && tts::kokoro_model_dir(&c.cfg).join("voices-v1.0.bin").exists()
+            && tts::kokoro_model_dir(&c.cfg)
+                .join("voices-v1.0.bin")
+                .exists()
     } else {
         c.cfg.piper_voice_path().exists()
     };
@@ -1342,7 +1595,11 @@ fn status_text(core: &Arc<Mutex<Core>>) -> String {
         if voice_ok { "ok" } else { "missing" }
     ));
     s.push_str(&format!("inject_mode: {}\n", c.cfg.inject_mode));
-    s.push_str(&format!("auto_send: {}\n", if c.cfg.auto_send { "on" } else { "off" }));
+    s.push_str(&format!("inject_target: {}\n", c.cfg.inject_target));
+    s.push_str(&format!(
+        "auto_send: {}\n",
+        if c.cfg.auto_send { "on" } else { "off" }
+    ));
     let (vocab_words, vocab_learned) = vocab::prompt_stats(&c.cfg);
     s.push_str(&format!(
         "vocab: {} hint words ({} learned), learning: {}\n",

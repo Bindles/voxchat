@@ -41,7 +41,7 @@ pub fn wake_phrases(cfg: &Config) -> Vec<String> {
         }
         return v;
     }
-    vec!["pineapple".into(), "buffy".into()]
+    vec!["buffy".into()]
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +60,9 @@ pub struct Config {
     pub source: String,
     pub rate: u32,
     pub inject_mode: String,
+    /// Where dictation goes: "focused" (active window) or "freebuff" (focus the
+    /// Freebuff Desktop window, type, then give focus back).
+    pub inject_target: String,
     pub paste_fallback: bool,
     /// Press Enter after dictation text is typed (default false).
     pub auto_send: bool,
@@ -105,8 +108,11 @@ source=
 rate=16000
 # Language for whisper (en, auto, de, ...).
 language=en
-# How text reaches the focused app: type (wtype) or paste (clipboard + Ctrl+V).
+# How text reaches the app: type (wtype) or paste (clipboard + Ctrl+V).
 inject_mode=type
+# Where dictation goes: focused = the active window (default), freebuff = the
+# Freebuff Desktop window (focus it, type, optionally Enter, then focus back).
+inject_target=focused
 # If typing fails, fall back to clipboard paste.
 paste_fallback=true
 # Press Enter right after the dictated text is typed, to send it (default off).
@@ -122,9 +128,9 @@ game_mode=false
 # wake word, then whisper transcribes until about 1 s of silence.
 wake=false
 # Wake phrases, comma-separated (English words the KWS BPE tokens can spell).
-# Default list: pineapple and buffy. wake_word= stays a one-phrase alias.
-wake_words=pineapple,buffy
-wake_word=pineapple
+# Default: buffy. wake_word= stays a one-phrase alias.
+wake_words=buffy
+wake_word=buffy
 # Silence in ms after speech that ends a wake-mode utterance.
 wake_silence_ms=1000
 # Desktop notifications for errors and toggles.
@@ -181,6 +187,14 @@ impl Default for Config {
             source: get("source"),
             rate: get("rate").parse().unwrap_or(16000),
             inject_mode: get("inject_mode"),
+            inject_target: {
+                let t = get("inject_target").trim().to_ascii_lowercase();
+                if t.is_empty() {
+                    "focused".into()
+                } else {
+                    t
+                }
+            },
             paste_fallback: get("paste_fallback") != "false",
             auto_send: truthy(&get("auto_send")),
             normalize: get("normalize") != "false",
@@ -191,14 +205,14 @@ impl Default for Config {
             wake_words: {
                 let list = split_phrases(&get("wake_words"));
                 if list.is_empty() {
-                    vec!["pineapple".into(), "buffy".into()]
+                    vec!["buffy".into()]
                 } else {
                     list
                 }
             },
             wake_word: {
                 let list = split_phrases(&get("wake_words"));
-                list.first().cloned().unwrap_or_else(|| "pineapple".into())
+                list.first().cloned().unwrap_or_else(|| "buffy".into())
             },
             wake_silence_ms: get("wake_silence_ms").parse().unwrap_or(1000),
             notify: get("notify") != "false",
@@ -268,27 +282,59 @@ impl Config {
         let map = parse_text(&text);
         let data = util::data_dir();
         let get = |k: &str| map.get(k).cloned();
-        if let Some(v) = get("model") { cfg.model = resolve(&data.join("models"), &v); }
-        if let Some(v) = get("engine") { cfg.engine = v; }
-        if let Some(v) = get("voice") { cfg.voice = v; }
-        if let Some(v) = get("source") { cfg.source = v; }
-        if let Some(v) = get("rate") { cfg.rate = v.parse().unwrap_or(cfg.rate); }
-        if let Some(v) = get("language") { cfg.language = v; }
-        if let Some(v) = get("inject_mode") { cfg.inject_mode = v; }
-        if let Some(v) = get("paste_fallback") { cfg.paste_fallback = v != "false"; }
-        if let Some(v) = get("auto_send") { cfg.auto_send = truthy(&v); }
-        if let Some(v) = get("normalize") { cfg.normalize = v != "false"; }
-        if let Some(v) = get("autoread") { cfg.autoread = v == "true"; }
-        if let Some(v) = get("muted") { cfg.muted = v == "true"; }
-        if let Some(v) = get("game_mode") { cfg.game_mode = v == "true"; }
-        if let Some(v) = get("wake") { cfg.wake = v == "true"; }
+        if let Some(v) = get("model") {
+            cfg.model = resolve(&data.join("models"), &v);
+        }
+        if let Some(v) = get("engine") {
+            cfg.engine = v;
+        }
+        if let Some(v) = get("voice") {
+            cfg.voice = v;
+        }
+        if let Some(v) = get("source") {
+            cfg.source = v;
+        }
+        if let Some(v) = get("rate") {
+            cfg.rate = v.parse().unwrap_or(cfg.rate);
+        }
+        if let Some(v) = get("language") {
+            cfg.language = v;
+        }
+        if let Some(v) = get("inject_mode") {
+            cfg.inject_mode = v;
+        }
+        if let Some(v) = get("inject_target") {
+            let t = v.trim().to_ascii_lowercase();
+            cfg.inject_target = if t.is_empty() { "focused".into() } else { t };
+        }
+        if let Some(v) = get("paste_fallback") {
+            cfg.paste_fallback = v != "false";
+        }
+        if let Some(v) = get("auto_send") {
+            cfg.auto_send = truthy(&v);
+        }
+        if let Some(v) = get("normalize") {
+            cfg.normalize = v != "false";
+        }
+        if let Some(v) = get("autoread") {
+            cfg.autoread = v == "true";
+        }
+        if let Some(v) = get("muted") {
+            cfg.muted = v == "true";
+        }
+        if let Some(v) = get("game_mode") {
+            cfg.game_mode = v == "true";
+        }
+        if let Some(v) = get("wake") {
+            cfg.wake = v == "true";
+        }
         {
             let mut words = match get("wake_words") {
                 Some(v) if !split_phrases(&v).is_empty() => split_phrases(&v),
                 _ => {
                     let mut w = match get("wake_word") {
                         Some(v) if !split_phrases(&v).is_empty() => split_phrases(&v),
-                        _ => vec!["pineapple".to_string()],
+                        _ => vec!["buffy".to_string()],
                     };
                     // Old single-phrase configs still get the "buffy" alias.
                     if !w.iter().any(|p| p.eq_ignore_ascii_case("buffy")) {
@@ -298,25 +344,53 @@ impl Config {
                 }
             };
             if words.is_empty() {
-                words = vec!["pineapple".into(), "buffy".into()];
+                words = vec!["buffy".into()];
             }
             cfg.wake_word = words[0].clone();
             cfg.wake_words = words;
         }
-        if let Some(v) = get("wake_silence_ms") { cfg.wake_silence_ms = v.parse().unwrap_or(cfg.wake_silence_ms); }
-        if let Some(v) = get("notify") { cfg.notify = v != "false"; }
-        if let Some(v) = get("length_scale") { cfg.length_scale = v.parse().unwrap_or(cfg.length_scale); }
-        if let Some(v) = get("max_record_secs") { cfg.max_record_secs = v.parse().unwrap_or(cfg.max_record_secs); }
-        if let Some(v) = get("use_server") { cfg.use_server = v != "false"; }
-        if let Some(v) = get("vad") { cfg.vad = v != "false"; }
-        if let Some(v) = get("vad_model") { cfg.vad_model = resolve(&data.join("models"), &v); }
-        if let Some(v) = get("whisper_host") { cfg.host = v; }
-        if let Some(v) = get("whisper_port") { cfg.port = v.parse().unwrap_or(cfg.port); }
-        if let Some(v) = get("whisper_threads") { cfg.threads = v.parse().unwrap_or(cfg.threads); }
-        if let Some(v) = get("vocab") { cfg.vocab = v != "false"; }
-        if let Some(v) = get("vocab_max_words") { cfg.vocab_max_words = v.parse().unwrap_or(cfg.vocab_max_words); }
-        if let Some(v) = get("learn") { cfg.learn = v != "false"; }
-        if let Some(v) = get("learn_interval") { cfg.learn_interval = v.parse().unwrap_or(cfg.learn_interval); }
+        if let Some(v) = get("wake_silence_ms") {
+            cfg.wake_silence_ms = v.parse().unwrap_or(cfg.wake_silence_ms);
+        }
+        if let Some(v) = get("notify") {
+            cfg.notify = v != "false";
+        }
+        if let Some(v) = get("length_scale") {
+            cfg.length_scale = v.parse().unwrap_or(cfg.length_scale);
+        }
+        if let Some(v) = get("max_record_secs") {
+            cfg.max_record_secs = v.parse().unwrap_or(cfg.max_record_secs);
+        }
+        if let Some(v) = get("use_server") {
+            cfg.use_server = v != "false";
+        }
+        if let Some(v) = get("vad") {
+            cfg.vad = v != "false";
+        }
+        if let Some(v) = get("vad_model") {
+            cfg.vad_model = resolve(&data.join("models"), &v);
+        }
+        if let Some(v) = get("whisper_host") {
+            cfg.host = v;
+        }
+        if let Some(v) = get("whisper_port") {
+            cfg.port = v.parse().unwrap_or(cfg.port);
+        }
+        if let Some(v) = get("whisper_threads") {
+            cfg.threads = v.parse().unwrap_or(cfg.threads);
+        }
+        if let Some(v) = get("vocab") {
+            cfg.vocab = v != "false";
+        }
+        if let Some(v) = get("vocab_max_words") {
+            cfg.vocab_max_words = v.parse().unwrap_or(cfg.vocab_max_words);
+        }
+        if let Some(v) = get("learn") {
+            cfg.learn = v != "false";
+        }
+        if let Some(v) = get("learn_interval") {
+            cfg.learn_interval = v.parse().unwrap_or(cfg.learn_interval);
+        }
         cfg
     }
 

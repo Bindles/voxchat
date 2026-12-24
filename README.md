@@ -16,7 +16,7 @@ Everything runs on this machine. No cloud. No accounts. No wrappers.
 | Noise gate | Silero VAD (`ggml-silero-v5.1.2.bin`) | Silence/noise gives no text instead of hallucinated words |
 | Voice out | Kokoro-82M (`kokoro-onnx` + ONNX Runtime on the RTX 3060, voice `af_heart`) + `paplay`; Piper as fallback | Natural warm voice, about 0.1-0.25 s to first audio on GPU |
 | Typing | `wtype` (Wayland virtual keyboard); clipboard paste fallback | Works in every focused window, including Electron |
-| Wake word (optional, off by default) | sherpa-onnx keyword spotting, Zipformer 3.3M English model + Silero VAD, CPU only | ~2% of one core and ~160 MB idle, phrases in `wake_words` (default pineapple, buffy), no whisper until a wake word fires |
+| Wake word (optional, off by default) | sherpa-onnx keyword spotting, Zipformer 3.3M English model + Silero VAD, CPU only | ~1.7% of one core and ~150 MB idle, phrase in `wake_words` (default buffy), no whisper until the wake word fires |
 | Notifications | `notify-send` with a clean `LD_LIBRARY_PATH`, `gdbus` D-Bus fallback | Works even when started from Freebuff Desktop's AppImage |
 | Read aloud | `wl-paste` (selection/clipboard), `paplay` | No app support needed |
 | Freebuff Desktop auto-read | Node watcher over Freebuff's local IndexedDB log | Reads completed replies straight from disk |
@@ -102,7 +102,8 @@ double-tap Caps Lock):
   is `caps:none`, the key goes back to the game.
 - **Game mode turns off only push-to-talk** (Caps Lock / `SUPER + ALT + V`).
   If wake mode is on, it keeps listening in game mode, so hands-free talking
-  works while gaming: say "pineapple" or "buffy" and speak. Game mode does not
+  works while gaming: say "buffy" (or another phrase in `wake_words`) and
+  speak. Game mode does not
   change audio devices, mixer settings or mic gain; without wake mode it starts
   no microphone capture at all.
 - **Why `code:66`:** with `caps:none` the Caps key has no `Caps_Lock` keysym
@@ -136,19 +137,21 @@ Wake mode adds a hands-free trigger:
    sherpa-onnx `KeywordSpotter` with the 3.3M-parameter English BPE Zipformer
    model `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` and its own
    `parec` mic capture at 16 kHz mono). It reads 100 ms chunks and calls no
-   whisper model. The default wake phrases are **"pineapple"** and **"buffy"**;
-   either one wakes it.
+   whisper model. The default wake phrase is **"buffy"** (`wake_words=buffy`;
+   add more with a comma list, for example `buffy,pineapple`).
 2. When the phrase fires, the widget state changes to **listening** and the
    worker feeds audio to Silero VAD (`silero_vad.onnx`, 512-sample windows,
    `min_silence_duration` from `wake_silence_ms`). It keeps about 1.5 s of
    pre-roll from before the hit so the start of the sentence is not clipped.
 3. After about 1 s of silence (default 1000 ms), the worker sends the utterance
    to VoxChat. The daemon runs the usual whisper.cpp Vulkan transcription and
-   removes the leading wake phrase (for example "Pineapple," or "Buffy,").
-   If a sentence follows ("Pineapple, what time is it?"), the daemon types the
-   rest into the focused window, logs `wake dictated ...`, and the worker goes
+   keeps only the text after the wake phrase. Speech before the wake phrase is
+   dropped (for example "I am talking to Sam, Buffy move this window" becomes
+   "move this window"), and a one-letter mishearing of the wake word ("Wuffy"
+   for "buffy") is also stripped. If a sentence follows, the daemon types the
+   rest into the target window, logs `wake dictated ...`, and the worker goes
    back to waiting. Only then is the GPU whisper model used.
-4. If you pause after just the wake phrase ("Pineapple."), VoxChat does not
+4. If you pause after just the wake phrase ("Buffy."), VoxChat does not
    drop the turn: it logs `wake: only wake phrase heard (...), still listening
    for the sentence`, keeps the widget state on **listening**, and tells the
    worker to stay in listening mode for up to 1 s so you can say the sentence
@@ -167,13 +170,27 @@ voxchat autosend off  # type text only (default)
 ```
 
 In wake mode: `voxchat status` shows `wake: on (waiting|listening)`, the
-configured phrases, `wake_worker` (`running` or `not running`) and
-`wake_source` (`default mic` or the configured `source=`), so you can see at a
-glance whether the worker and its `parec` capture are up and which microphone
-they use. The daemon log shows `wake worker started ... source=...`,
-`wake worker ready: READY cpu` and `wake worker stdout closed` lines. The
-widget shows the state line even in game mode. Wake mode stays `waiting` or
-`listening` in game mode too. The state is saved as `wake=true|false` in
+configured phrases, `wake_worker` (`running` or `not running`), `wake_source`
+(`default mic` or the configured `source=`) and `inject_target` (`focused` or
+`freebuff`), so you can see at a glance whether the worker and its `parec`
+capture are up and where the text goes. The daemon log shows `wake worker
+started ... source=...`, `wake worker ready: READY cpu` and `wake worker
+stdout closed` lines. The widget shows the state line even in game mode. Wake
+mode stays `waiting` or `listening` in game mode too.
+
+Config keys (in `~/.config/voxchat/config`, or `voxchat config set KEY VALUE`):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `wake` | `false` | Wake-word listener on/off. Off until you turn it on with `voxchat wake on`, `SUPER + ALT + Z`, or the widget. |
+| `wake_words` | `buffy` | Comma-separated wake phrases. `wake_word=` is kept as the old one-phrase alias. |
+| `source` | empty | Microphone for push-to-talk and wake mode. Empty = system default; otherwise a name from `pactl list sources short`. |
+| `auto_send` | `false` | Press Enter after typing the text, in the same target window. |
+| `inject_target` | `focused` | `focused` types into the active window (Freebuff Desktop, freecode Desktop, terminal, browser, editor). `freebuff` focuses the Freebuff Desktop window, types (and presses Enter if `auto_send` is on), then gives focus back. |
+| `wake_silence_ms` | `1000` | Silence after speech that ends a wake utterance. |
+
+Wake mode is off by default. `voxchat wake on` (or the widget / hotkey) turns
+it on; `voxchat wake off` stops it. The state is saved as `wake=true|false` in
 `~/.config/voxchat/config`.
 
 ## Auto-send after dictation (`auto_send`)
@@ -198,25 +215,33 @@ desktop notification appears.
 
 ### Idle cost (measured on this PC)
 
-While waiting for the wake phrases with the default mic source, the wake
-worker (Python + sherpa-onnx KWS + Silero VAD) used about **1.8% of one CPU
-core** (18 CPU ticks in 10 s, 1 KWS thread) and about **150 MB RSS**; its
-`parec` child used about **0.0-0.1% of one core** and **5-9 MB RSS**.
+While waiting for the wake phrase with the default mic source, the wake
+worker (Python + sherpa-onnx KWS + Silero VAD) used about **1.7% of one CPU
+core** (17 CPU ticks in 10 s, 1 KWS thread) and about **150 MB RSS**; its
+`parec` child used about **0.0-0.1% of one core** and **6 MB RSS**.
 Whisper-server stays dormant in VRAM as usual. After a wake word, the whole
 round trip in the tests was about **190-290 ms** (about 110-130 ms whisper STT,
 70-160 ms injection). The wake worker is stopped when wake mode is off; it
 keeps running in game mode.
 
+Added delay for the hands-free path: `wake_silence_ms` (1000 ms by default)
+plus one 100 ms KWS chunk to detect the wake word plus whisper STT + typing.
+On the loopback test the STT + injection part was **70-340 ms** (whisper on
+the RTX 3060; real `wtype` typing can add about 50-250 ms). So expect about
+**1.3-1.5 s** from the end of the command to the text in the box.
+
 ### Change or pick phrases
 
 ```sh
-voxchat config set wake_words "pineapple,buffy"      # comma-separated list
-voxchat config set wake_words "hey pineapple,hey buffy"
+voxchat config set wake_words "buffy"                # default, comma list
+voxchat config set wake_words "buffy,pineapple"      # optional extra phrase
+voxchat config set inject_target freebuff            # or focused (default)
 voxchat wake off && voxchat wake on                  # or voxchat restart
 # or in ~/.config/voxchat/config:
-# wake_words=pineapple,buffy
-# wake_word=hey pineapple        # old one-phrase key still accepted
+# wake_words=buffy
+# wake_word=buffy                # old one-phrase key still accepted
 # wake_silence_ms=1000
+# inject_target=focused
 ```
 
 How it works: the worker tokenizes each phrase into BPE pieces with the model's
@@ -242,8 +267,18 @@ bananas.") produced no wake event and no typed text.
   question typed **"what is the weather in Berlin today?"** (pineapple) and
   **"what time is it?"** (buffy) into a focused scratch text window, with the
   wake phrase stripped and the state returning to waiting.
+- Synthetic loopback (PipeWire null-sink monitor + fake `wtype`, game mode on):
+  "Buffy, move this window." typed **"move this window."**;
+  "I am talking to Sam." produced no wake event and no text;
+  "I am talking to Sam, Buffy, move this window." typed only **"move this
+  window."** (speech before the wake word filtered out).
+- Freebuff target + auto_send: with `inject_target=freebuff` and
+  `auto_send=true`, the fake `hyprctl` log showed `activewindow -j`, `dispatch
+  focuswindow class:freebuff`, text + Return, then `dispatch focuswindow
+  address:0xabc123` (focus restored). With `inject_target=focused` no hyprctl
+  call is made.
 - With game mode on and wake mode on, the buffy phrase still typed
-  "what time is it?" while push-to-talk stayed off and the wake worker stayed
+  "move this window." while push-to-talk stayed off and the wake worker stayed
   the same process. With wake mode off, game mode started no mic capture.
 - Wake-only pause follow-up: saying only "Buffy." fired the wake word, the
   state stayed **listening**, the log said `only wake phrase heard ("Buffy."),
@@ -321,10 +356,13 @@ Config file: `~/.config/voxchat/config` (key=value). Use
   VRAM, 0 % CPU idle) so the first word comes back in about 0.1 s. Set
   `use_server=false` to run one-shot `whisper-cli` per dictation (frees VRAM but
   adds about 1.5 s).
-- **Wake mode** (`wake=false`, `wake_words=pineapple,buffy`,
-  `wake_silence_ms=1000`): see the wake-word section above. Off by default;
-  `wake_words` is a comma-separated phrase list; `wake_silence_ms` is the
-  silence after speech that ends a wake utterance.
+- **Wake mode** (`wake=false`, `wake_words=buffy`, `wake_silence_ms=1000`):
+  see the wake-word section above. Off by default; `wake_words` is a
+  comma-separated phrase list; `wake_silence_ms` is the silence after speech
+  that ends a wake utterance.
+- **Target** (`inject_target=focused`): `focused` types into the active window;
+  `freebuff` focuses the Freebuff Desktop window, types and sends Enter there,
+  then gives focus back. Set it with `voxchat config set inject_target freebuff`.
 - **Auto-send** (`auto_send=false`): press Enter right after dictation in all
   modes (Caps Lock, `SUPER + ALT + V`, wake mode). False types only. Also
   `voxchat config set auto_send on|off`, `voxchat autosend`, or the widget's
@@ -438,7 +476,8 @@ Hyprland hotkey -> voxchat CLI -> Unix socket -> daemon
   ptt up    -> gain normalize -> WAV -> POST http://127.0.0.1:8178/inference
             -> vocabulary hint (vocab.txt + learned words) -> whisper-server
                (Vulkan GPU + Silero VAD) -> text
-            -> wtype (or wl-copy + Ctrl+V) types into the focused window
+            -> wtype (or wl-copy + Ctrl+V) types into the focused window,
+               or into the Freebuff Desktop window when inject_target=freebuff
             -> auto_send=true: wtype -k Return right after typing
   speak     -> markdown cleaner -> sentence chunks -> kokoro worker (GPU)
                or piper -> paplay

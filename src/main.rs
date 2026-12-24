@@ -54,9 +54,12 @@ USAGE
 
 fn send_cmd(cmd: &str) -> Result<String, String> {
     let sock = util::socket_path();
-    let mut stream = UnixStream::connect(&sock).map_err(|e| format!("daemon not running ({})", e))?;
+    let mut stream =
+        UnixStream::connect(&sock).map_err(|e| format!("daemon not running ({})", e))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    stream.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(cmd.as_bytes())
+        .map_err(|e| e.to_string())?;
     stream.write_all(b"\n").map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
     let mut out = String::new();
@@ -93,7 +96,8 @@ fn start_daemon() -> Result<(), String> {
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let wayland = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-1".into());
-    let xdg = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", unsafe { getuid() }));
+    let xdg = env::var("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|_| format!("/run/user/{}", unsafe { getuid() }));
     // setsid detaches from the terminal so the daemon survives the shell.
     let mut cmd = if util::which("setsid").is_some() {
         let mut c = Command::new("setsid");
@@ -127,13 +131,25 @@ fn doctor() -> i32 {
     let cfg = Config::load();
     let mut fails = 0;
     let mut check = |ok: bool, label: &str, detail: &str| {
-        println!("{} {:<22} {}", if ok { "OK  " } else { "FAIL" }, label, detail);
+        println!(
+            "{} {:<22} {}",
+            if ok { "OK  " } else { "FAIL" },
+            label,
+            detail
+        );
         if !ok {
             fails += 1;
         }
     };
-    check(cfg.model.exists(), "whisper model", &cfg.model.display().to_string());
-    println!("INFO {:<22} {} ({})", "speech engine", cfg.engine, cfg.voice);
+    check(
+        cfg.model.exists(),
+        "whisper model",
+        &cfg.model.display().to_string(),
+    );
+    println!(
+        "INFO {:<22} {} ({})",
+        "speech engine", cfg.engine, cfg.voice
+    );
     if cfg.is_kokoro() {
         let kdir = tts::kokoro_model_dir(&cfg);
         check(
@@ -154,12 +170,20 @@ fn doctor() -> i32 {
                 .unwrap_or_else(|| "missing (run install.sh)".into()),
         );
         let script = tts::kokoro_script(&cfg);
-        check(script.exists(), "kokoro worker", &script.display().to_string());
+        check(
+            script.exists(),
+            "kokoro worker",
+            &script.display().to_string(),
+        );
     } else {
         let pv = cfg.piper_voice_path();
         check(pv.exists(), "piper voice", &pv.display().to_string());
     }
-    check(!cfg.vad || cfg.vad_model.exists(), "vad model", &cfg.vad_model.display().to_string());
+    check(
+        !cfg.vad || cfg.vad_model.exists(),
+        "vad model",
+        &cfg.vad_model.display().to_string(),
+    );
     let ws = cfg.bin_dir.join("whisper-server");
     check(ws.exists(), "whisper-server", &ws.display().to_string());
     let wc = cfg.bin_dir.join("whisper-cli");
@@ -209,7 +233,20 @@ fn doctor() -> i32 {
     println!(
         "INFO {:<22} {}",
         "auto_send",
-        if cfg.auto_send { "on (press Enter after text)" } else { "off (type text only)" }
+        if cfg.auto_send {
+            "on (press Enter after text)"
+        } else {
+            "off (type text only)"
+        }
+    );
+    println!(
+        "INFO {:<22} {}",
+        "inject target",
+        if cfg.inject_target == "freebuff" {
+            "freebuff (Freebuff Desktop window)"
+        } else {
+            "focused (active window)"
+        }
     );
     let piper = tts::piper_bin(&cfg);
     if cfg.is_kokoro() {
@@ -217,10 +254,18 @@ fn doctor() -> i32 {
             "{} {:<22} {}",
             if piper.is_some() { "OK  " } else { "INFO" },
             "piper (fallback)",
-            piper.map(|p| p.display().to_string()).unwrap_or_else(|| "missing (optional)".into())
+            piper
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "missing (optional)".into())
         );
     } else {
-        check(piper.is_some(), "piper", &piper.map(|p| p.display().to_string()).unwrap_or_else(|| "missing".into()));
+        check(
+            piper.is_some(),
+            "piper",
+            &piper
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "missing".into()),
+        );
     }
     for (label, bin) in [
         ("wtype", "wtype"),
@@ -230,30 +275,90 @@ fn doctor() -> i32 {
         ("player", "paplay"),
     ] {
         let found = util::which(bin);
-        check(found.is_some(), label, &found.map(|p| p.display().to_string()).unwrap_or_else(|| format!("{} missing", bin)));
+        check(
+            found.is_some(),
+            label,
+            &found
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("{} missing", bin)),
+        );
     }
     let node = util::which("node");
-    check(node.is_some(), "node (auto-read)", &node.map(|p| p.display().to_string()).unwrap_or_else(|| "missing (optional)".into()));
-    check(cfg.watcher.exists(), "reply watcher", &cfg.watcher.display().to_string());
+    check(
+        node.is_some(),
+        "node (auto-read)",
+        &node
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "missing (optional)".into()),
+    );
+    check(
+        cfg.watcher.exists(),
+        "reply watcher",
+        &cfg.watcher.display().to_string(),
+    );
     let vpath = vocab::seed_path();
-    println!("{} {:<22} {}", if vpath.exists() { "OK  " } else { "INFO" }, "vocabulary", if vpath.exists() { vpath.display().to_string() } else { format!("{} (run: voxchat vocab init)", vpath.display()) });
+    println!(
+        "{} {:<22} {}",
+        if vpath.exists() { "OK  " } else { "INFO" },
+        "vocabulary",
+        if vpath.exists() {
+            vpath.display().to_string()
+        } else {
+            format!("{} (run: voxchat vocab init)", vpath.display())
+        }
+    );
     let session = env::var("WAYLAND_DISPLAY").unwrap_or_default();
-    check(!session.is_empty(), "wayland session", &format!("WAYLAND_DISPLAY={}", session));
+    check(
+        !session.is_empty(),
+        "wayland session",
+        &format!("WAYLAND_DISPLAY={}", session),
+    );
     let daemon = send_cmd("ping").is_ok();
-    println!("{} {:<22} {}", if daemon { "OK  " } else { "INFO" }, "daemon", if daemon { "running" } else { "not running (voxchat start)" });
-    if let Some(out) = Command::new("pactl").arg("get-default-source").output().ok() {
+    println!(
+        "{} {:<22} {}",
+        if daemon { "OK  " } else { "INFO" },
+        "daemon",
+        if daemon {
+            "running"
+        } else {
+            "not running (voxchat start)"
+        }
+    );
+    if let Some(out) = Command::new("pactl")
+        .arg("get-default-source")
+        .output()
+        .ok()
+    {
         if out.status.success() {
-            println!("INFO {:<22} {}", "default microphone", String::from_utf8_lossy(&out.stdout).trim());
+            println!(
+                "INFO {:<22} {}",
+                "default microphone",
+                String::from_utf8_lossy(&out.stdout).trim()
+            );
         }
     }
     if let Ok(log) = fs::read_to_string(util::state_dir().join("whisper-server.log")) {
-        let gpu = log.lines().rev().find(|l| l.contains("using Vulkan") || l.contains("CPU"));
+        let gpu = log
+            .lines()
+            .rev()
+            .find(|l| l.contains("using Vulkan") || l.contains("CPU"));
         if let Some(line) = gpu {
             println!("INFO {:<22} {}", "whisper backend", line.trim());
         }
     }
-    println!("{}", if fails == 0 { "All checks passed." } else { "Some checks failed; run install.sh." });
-    if fails == 0 { 0 } else { 1 }
+    println!(
+        "{}",
+        if fails == 0 {
+            "All checks passed."
+        } else {
+            "Some checks failed; run install.sh."
+        }
+    );
+    if fails == 0 {
+        0
+    } else {
+        1
+    }
 }
 
 fn transcribe_file(path: &str) -> i32 {
@@ -297,7 +402,10 @@ fn config_cmd(args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
         None => {
             println!("# {}", util::config_path().display());
-            print!("{}", fs::read_to_string(util::config_path()).unwrap_or_default());
+            print!(
+                "{}",
+                fs::read_to_string(util::config_path()).unwrap_or_default()
+            );
             0
         }
         Some("get") => {
@@ -451,14 +559,20 @@ fn voices_cmd() -> i32 {
         names.sort();
         for n in names {
             any = true;
-            let mark = if !cfg.is_kokoro() && n == cfg.voice { "*" } else { " " };
+            let mark = if !cfg.is_kokoro() && n == cfg.voice {
+                "*"
+            } else {
+                " "
+            };
             println!("  {} {}", mark, n);
         }
     }
     if !any {
         println!("  (none)");
     }
-    println!("\nSwitch with: voxchat config set engine kokoro|piper  and  voxchat config set voice NAME");
+    println!(
+        "\nSwitch with: voxchat config set engine kokoro|piper  and  voxchat config set voice NAME"
+    );
     0
 }
 
@@ -471,7 +585,11 @@ fn vocab_cmd(args: &[String]) -> i32 {
             0
         }
         Some("add") => {
-            let words: Vec<&str> = args[1..].iter().map(|s| s.as_str()).filter(|s| !s.trim().is_empty()).collect();
+            let words: Vec<&str> = args[1..]
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .collect();
             if words.is_empty() {
                 eprintln!("usage: voxchat vocab add WORD...");
                 return 2;
@@ -511,7 +629,11 @@ fn vocab_cmd(args: &[String]) -> i32 {
             }
         },
         Some("clear") | Some("reset") => {
-            vocab::clear(args.get(1).map(|s| s == "all" || s == "--all").unwrap_or(false));
+            vocab::clear(
+                args.get(1)
+                    .map(|s| s == "all" || s == "--all")
+                    .unwrap_or(false),
+            );
             0
         }
         Some("init") => {
@@ -586,7 +708,11 @@ fn main() {
             0
         }
         Some(cmd) => {
-            let rest = if args.len() > 1 { args[1..].join(" ") } else { String::new() };
+            let rest = if args.len() > 1 {
+                args[1..].join(" ")
+            } else {
+                String::new()
+            };
             let line = match cmd {
                 "ptt" | "talk" => format!("ptt {}", rest).trim().to_string(),
                 "toggle" => "ptt toggle".into(),

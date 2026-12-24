@@ -13,7 +13,10 @@ pub fn read_clipboard() -> String {
 }
 
 pub fn read_selection() -> String {
-    match Command::new("wl-paste").args(["--primary", "--no-newline"]).output() {
+    match Command::new("wl-paste")
+        .args(["--primary", "--no-newline"])
+        .output()
+    {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
         _ => String::new(),
     }
@@ -77,11 +80,65 @@ pub fn paste_text(text: &str) -> Result<(), String> {
     res
 }
 
-/// Send dictation text to the focused app.
-pub fn inject(cfg: &Config, text: &str) -> Result<&'static str, String> {
-    if text.trim().is_empty() {
-        return Ok("empty");
+fn hyprctl(args: &[&str]) -> Option<String> {
+    let out = Command::new("hyprctl").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
     }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn json_string_field(body: &str, field: &str) -> Option<String> {
+    let needle = format!("\"{}\"", field);
+    let pos = body.find(&needle)?;
+    let rest = &body[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Focus the Freebuff Desktop window. Returns the previous window address so
+/// it can be restored, or None when Hyprland or the window is not available.
+fn focus_freebuff() -> Option<String> {
+    let active = hyprctl(&["activewindow", "-j"])?;
+    let prev_addr = json_string_field(&active, "address")?;
+    let prev_class = json_string_field(&active, "class").unwrap_or_default();
+    if prev_class.eq_ignore_ascii_case("freebuff") {
+        return Some(prev_addr);
+    }
+    let out = hyprctl(&["dispatch", "focuswindow", "class:freebuff"])?;
+    if out.trim().starts_with("ok") {
+        thread::sleep(Duration::from_millis(90));
+        Some(prev_addr)
+    } else {
+        None
+    }
+}
+
+fn restore_focus(addr: &str) {
+    if !addr.is_empty() && addr != "0x0" {
+        let arg = format!("address:{}", addr);
+        let _ = hyprctl(&["dispatch", "focuswindow", &arg]);
+    }
+}
+
+/// Run `f` with the configured target focused, then give focus back.
+fn with_target<T>(cfg: &Config, f: impl FnOnce() -> T) -> T {
+    if cfg.inject_target.eq_ignore_ascii_case("freebuff") {
+        if let Some(prev) = focus_freebuff() {
+            let out = f();
+            thread::sleep(Duration::from_millis(90));
+            restore_focus(&prev);
+            return out;
+        }
+        util::log("inject_target=freebuff: Freebuff window not found; using focused window");
+    }
+    f()
+}
+
+fn inject_focused(cfg: &Config, text: &str) -> Result<&'static str, String> {
     let mode = cfg.inject_mode.as_str();
     if mode == "paste" {
         paste_text(text)?;
@@ -98,4 +155,31 @@ pub fn inject(cfg: &Config, text: &str) -> Result<&'static str, String> {
             }
         }
     }
+}
+
+/// Send dictation text to the configured target (focused window by default).
+pub fn inject(cfg: &Config, text: &str) -> Result<&'static str, String> {
+    if text.trim().is_empty() {
+        return Ok("empty");
+    }
+    with_target(cfg, || inject_focused(cfg, text))
+}
+
+/// Send dictation text and, when auto_send is on, press Enter in the same
+/// target window before focus is given back. Returns (mode, enter_sent,
+/// enter_error).
+pub fn inject_and_send(cfg: &Config, text: &str) -> Result<(String, bool, Option<String>), String> {
+    if text.trim().is_empty() {
+        return Ok(("empty".into(), false, None));
+    }
+    with_target(cfg, || {
+        let mode = inject_focused(cfg, text)?;
+        if !cfg.auto_send {
+            return Ok((mode.to_string(), false, None));
+        }
+        match press_enter() {
+            Ok(()) => Ok((mode.to_string(), true, None)),
+            Err(e) => Ok((mode.to_string(), false, Some(e))),
+        }
+    })
 }

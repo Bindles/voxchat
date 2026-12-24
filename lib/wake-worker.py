@@ -262,7 +262,8 @@ def main():
     listen_last_speech = 0.0
     listen_buf = np.zeros(0, dtype=np.float32)
     # Rolling audio from while waiting: when the keyword fires, keep ~1.5 s
-    # before it so the sentence start after the wake word is not clipped.
+    # before it so the command right after the wake word is not clipped. The
+    # daemon strips everything before the wake phrase from the transcript.
     preroll_max = int(1.5 * SAMPLE_RATE)
     preroll = []
     preroll_len = 0
